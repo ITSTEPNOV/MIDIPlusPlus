@@ -16,8 +16,10 @@ struct SongTrack {
     bool drums = false;
 };
 
+enum class SongCue { Intro, Repeat, Ending, Fade };
+
 struct Song {
-    enum : uint32_t { Off = 0, On = 1, Pedal = 2 };
+    enum : uint32_t { Off = 0, On = 1, Pedal = 2, Expression = 3 };
 
     static uint32_t pack(uint32_t kind, uint32_t track, uint32_t note, uint32_t vel) {
         return (note & 127) | ((vel & 127) << 7) | ((kind & 3) << 14) | (track << 16);
@@ -35,6 +37,7 @@ struct Song {
     uint64_t notes = 0;
     uint64_t skipped = 0;
     double peakNotesPerSec = 0.0;
+    midi::PerformancePreset performancePreset = midi::PerformancePreset::Original;
     int format = 0;
     int division = 0;
     double bpm = 120.0;
@@ -45,6 +48,7 @@ struct Song {
     std::vector<std::pair<int64_t, double>> tempos;
     std::vector<uint32_t> len;
     std::vector<uint32_t> pedals;
+    std::vector<std::pair<size_t, size_t>> staggeredChords;
 
     size_t size() const { return t.size(); }
     double bpm_at(int64_t ns) const;
@@ -60,4 +64,7 @@ struct LoadOptions {
 
 std::shared_ptr<Song> load_song(const std::filesystem::path& path, const LoadOptions& opt,
     std::atomic<int>* progress = nullptr, const std::atomic<bool>* cancel = nullptr);
+bool is_note_sequence_file(const std::filesystem::path& path);
+std::shared_ptr<Song> make_song_cue(const Song& source, SongCue cue, int64_t position,
+    const std::vector<bool>& enabled);
 const char* gm_name(int program);

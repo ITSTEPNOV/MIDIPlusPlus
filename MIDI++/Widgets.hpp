@@ -1,4 +1,5 @@
 #pragma once
+#include "Languages.hpp"
 #include <windows.h>
 #include <array>
 #include <cstdint>
@@ -24,18 +25,26 @@ const Palette& pal();
 const Lcd& lcd();
 bool dark();
 void set_dark(bool on);
+void set_language(size_t index);
+size_t language();
+bool russian();
+const wchar_t* tr(const wchar_t* english, const wchar_t* russian);
 int scale(int v, int dpi);
 HFONT font(int dpi, int dip, int weight, const wchar_t* face = L"Segoe UI");
-void draw_button(const DRAWITEMSTRUCT* dis, bool on, int dpi, COLORREF fill = CLR_INVALID);
+enum class ButtonIcon { None, ChevronUp, ChevronDown, Brush };
+void draw_button(const DRAWITEMSTRUCT* dis, bool on, int dpi, COLORREF fill = CLR_INVALID,
+    ButtonIcon icon = ButtonIcon::None, bool showKeyboardFocus = true);
 void theme_window(HWND hwnd);
 void theme_control(HWND hwnd, const wchar_t* darkClass);
 
 constexpr WORD kSliderChange = 1;
 constexpr WORD kSliderCommit = 2;
+constexpr WORD kSliderCancel = 3;
+constexpr UINT kLanguageChanged = WM_APP + 106;
 
 class Slider {
 public:
-    HWND create(HWND parent, int id, int lo, int hi, int value);
+    HWND create(HWND parent, int id, const wchar_t* name, int lo, int hi, int value);
     void set(int value);
     void set_band(int a, int b);
     int value() const { return drag_ ? dragValue_ : value_; }

@@ -20,6 +20,7 @@ private:
     void CreateButton(const wchar_t* text, int id);
     void LayoutControls();
     void Restyle();
+    void Localize();
 
     // Event handlers
     static LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);

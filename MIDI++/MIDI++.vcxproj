@@ -106,6 +106,7 @@
     <ClInclude Include="json.hpp" />
     <ClInclude Include="KSMidi.h" />
     <ClInclude Include="LegitWindow.hpp" />
+    <ClInclude Include="Languages.hpp" />
     <ClInclude Include="LiveMidi.hpp" />
     <ClInclude Include="Output.hpp" />
     <ClInclude Include="Player.hpp" />
@@ -126,6 +127,7 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="config.json" />
+    <None Include="translations.tsv" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

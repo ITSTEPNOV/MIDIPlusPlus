@@ -24,12 +24,16 @@ public:
     virtual void commit(input::Batch&) {}
     virtual void restart(input::Batch&) {}
     virtual void sostenuto(input::Batch&, int, bool = false) {}
+    virtual void expression(input::Batch&, int) {}
     virtual void resume(input::Batch&, int, int) {}
     virtual void begin() {}
     virtual void end() {}
 };
 
 Sink& sink(Mode m);
+bool open_preview();
+void close_preview();
+void set_preview_volume(int percent);
 void reload(bool reset = true);
 void set_layout(HKL layout);
 void calibrate_volume();

@@ -12,7 +12,9 @@
 #include <GdiPlus.h>
 #include <dbt.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <windowsx.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -24,12 +26,15 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <set>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
 #pragma comment(lib, "Comctl32.lib")
 #pragma comment(lib, "Gdiplus.lib")
+#pragma comment(lib, "Ole32.lib")
 #pragma comment(linker,"\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace fs = std::filesystem;
@@ -42,9 +47,19 @@ namespace {
     constexpr UINT WM_APP_PLAYER = WM_APP + 102;
     constexpr UINT WM_APP_HOTKEY = WM_APP + 103;
     constexpr UINT WM_APP_LOADED = WM_APP + 104;
+    constexpr UINT WM_APP_IMPORTED = WM_APP + 105;
     constexpr UINT_PTR IDT_FRAME = 1;
     constexpr UINT_PTR IDT_STATS = 2;
     constexpr UINT_PTR IDT_DEVICES = 3;
+    constexpr int kCompactHeight = 202;
+    constexpr int kPianoTop = 500;
+    constexpr int kPianoHeaderHeight = 22;
+    constexpr int kPianoHeight = 54;
+    constexpr int kCollapsedLogHeight = 24;
+    constexpr int kStatusHeight = 22;
+    constexpr int kBottomGap = 6;
+    const fs::path kLibrary = L"midi";
+    constexpr wchar_t kImportPrefix[] = L".midipp-import-";
 
     enum : int {
         ID_SEARCH = 101, ID_CB_SORT, ID_BTN_REFRESH, ID_LB_MIDI, ID_BTN_PREV, ID_BTN_NEXT, ID_CHK_SHUFFLE,
@@ -53,7 +68,9 @@ namespace {
         ID_BTN_SUSTAIN, ID_SLIDER_SUSTAIN, ID_BTN_VOLADJ, ID_CB_BATCH, ID_BTN_LEGIT, ID_BTN_TRANSPOSE,
         ID_CB_MIDIDEV, ID_CB_MIDICH, ID_BTN_MIDI2QWERTY, ID_BTN_MIDICONNECT, ID_BTN_REFRESH_MIDI,
         ID_CHK_GAME, ID_CHK_TOP, ID_CHK_DARK, ID_SLIDER_OPACITY, ID_BTN_FOLDER, ID_BTN_STOP,
-        ID_EDIT_LOG, ID_BTN_CLEARLOG, ID_BTN_KEYDN, ID_BTN_KEYUP, ID_BTN_LOOP, ID_BTN_COMPACT,
+        ID_EDIT_LOG, ID_BTN_CLEARLOG, ID_BTN_KEYDN, ID_BTN_KEYUP, ID_BTN_LOOP, ID_BTN_COMPACT, ID_BTN_PREVIEW,
+        ID_BTN_NEW_PLAYLIST, ID_BTN_IMPORT_FOLDER, ID_BTN_LANGUAGE, ID_SLIDER_PREVIEW_VOLUME,
+        ID_BTN_INTRO, ID_BTN_REPEAT_NOTE, ID_BTN_ENDING, ID_BTN_FADE, ID_BTN_TOGGLE_LOG, ID_BTN_TOGGLE_PIANO,
     };
 
     enum Hotkey : WPARAM { HK_PLAY, HK_REWIND, HK_SKIP, HK_STOP };
@@ -66,7 +83,10 @@ namespace {
         bool folder = false;
         bool favorite = false;
         std::time_t written = 0;
+        int depth = 0;
     };
+
+    enum class SongAction { Load, Play, Preview };
 
     struct Loaded {
         uint64_t seq = 0;
@@ -74,13 +94,24 @@ namespace {
         std::shared_ptr<Song> song;
         std::string error;
         double ms = 0.0;
-        bool autoplay = false;
         int64_t keep = -1;
+    };
+
+    struct ImportedPlaylist {
+        fs::path folder;
+        size_t tracks = 0;
+        std::wstring error;
     };
 
     struct Panel {
         RECT r{};
         const wchar_t* title = L"";
+    };
+
+    struct Caption {
+        HWND control;
+        const wchar_t* english;
+        const wchar_t* russian;
     };
 
     struct App {
@@ -90,15 +121,18 @@ namespace {
         HBRUSH brBg = nullptr, brPanel = nullptr, brField = nullptr, brLog = nullptr;
         HWND search = nullptr, sortCombo = nullptr, list = nullptr;
         HWND speed = nullptr, tempoLabel = nullptr, keyLabel = nullptr, keyValue = nullptr;
+        HWND previewVolumeLabel = nullptr, previewVolumeValue = nullptr;
         HWND curveCombo = nullptr, batchCombo = nullptr, cutoffValue = nullptr;
         HWND devCombo = nullptr, chanCombo = nullptr, latency = nullptr, opacityLabel = nullptr, log = nullptr;
-        ui::Slider seek, cutoff, opacity;
+        HWND logTip = nullptr;
+        ui::Slider seek, previewVolume, cutoff, opacity;
         ui::PianoView piano;
         ui::Visualizer visual;
         ui::Display lcd;
         ui::StatusBar status;
         TrackControl tracks;
         std::vector<Panel> panels;
+        std::vector<Caption> captions;
         std::vector<RECT> frames;
         std::vector<RECT> screens;
         std::vector<TrackControl::TrackInfo> songRows;
@@ -109,14 +143,21 @@ namespace {
         Player player;
         std::shared_ptr<const Song> song;
         std::thread loader;
+        std::thread importer;
+        std::atomic<bool> cancelImport{ false };
+        ImportedPlaylist importResult;
         std::atomic<bool> cancelLoad{ false };
         std::atomic<int> loadProgress{ 0 };
         uint64_t loadSeq = 0;
         bool loading = false;
+        SongAction loadAction = SongAction::Load;
+        int64_t loadingKeep = -1;
         fs::path loadingPath;
-        fs::path dir = L"midi";
         std::vector<Item> items;
         std::vector<int> shown;
+        std::set<fs::path> expanded;
+        std::set<fs::path> collapsedSearch;
+        std::wstring searchQuery;
         std::vector<live::Device> devices;
         HWND lastExternal = nullptr;
         HWINEVENTHOOK hook = nullptr;
@@ -126,6 +167,7 @@ namespace {
         bool connectBegun = false;
         bool freshSong = false;
         bool wasPlaying = false;
+        bool wasPreviewing = false;
         int gameTranspose = 0;
         int shownSecond = -1;
         int away = 0;
@@ -141,6 +183,7 @@ namespace {
         int loopMode = 0;
         int64_t loopA = -1, loopB = -1;
         bool compact = false;
+        bool tabFocus = false;
     };
 
     App g;
@@ -330,6 +373,7 @@ namespace {
     }
 
     bool playing() { return g.player.playing(); }
+    bool preview_mode() { return g.player.output() == out::Mode::Preview; }
 
     bool system_dark() {
         DWORD light = 1, size = sizeof(light);
@@ -340,17 +384,47 @@ namespace {
 
     const wchar_t* sustain_label() {
         switch (cfg().playback.sustain) {
-        case midi::SustainMode::Down: return L"Sustain: Pedal";
-        case midi::SustainMode::Up: return L"Sustain: Inverted";
-        case midi::SustainMode::Hold: return L"Sustain: Hold";
-        case midi::SustainMode::Always: return L"Sustain: Always";
-        default: return L"Sustain: Off";
+        case midi::SustainMode::Down: return ui::tr(L"Sustain: Pedal", L"Сустейн: Педаль");
+        case midi::SustainMode::Up: return ui::tr(L"Sustain: Inverted", L"Сустейн: Инверт.");
+        case midi::SustainMode::Hold: return ui::tr(L"Sustain: Hold", L"Сустейн: Ноты");
+        case midi::SustainMode::Always: return ui::tr(L"Sustain: Always", L"Сустейн: Всегда");
+        default: return ui::tr(L"Sustain: Off", L"Сустейн: Выкл.");
         }
     }
 
     const wchar_t* output_label() {
         const auto& p = cfg().playback;
-        return p.output == midi::OutputMode::MidiConnect ? L"Out: MidiConnect" : p.typedKeys ? L"Out: Typed" : L"Out: Keys";
+        return p.output == midi::OutputMode::MidiConnect ? ui::tr(L"Out: MidiConnect", L"MidiConnect")
+            : p.typedKeys ? ui::tr(L"Out: Typed", L"Текст") : ui::tr(L"Out: Keys", L"Клавиши");
+    }
+
+    const wchar_t* play_label(bool playingToGame) {
+        return playingToGame ? ui::tr(L"Pause game", L"Пауза в игре") : ui::tr(L"Play in game", L"Играть в игре");
+    }
+
+    const wchar_t* preview_label(bool active) {
+        return active ? ui::tr(L"Pause preview", L"Пауза") : ui::tr(L"Preview audio", L"Прослушать");
+    }
+
+    const wchar_t* compact_label() {
+        return g.compact ? ui::tr(L"Full", L"Полный") : ui::tr(L"Compact", L"Компактно");
+    }
+
+    const wchar_t* section_toggle_label(int id) {
+        if (id == ID_BTN_TOGGLE_LOG)
+            return cfg().ui.logCollapsed ? ui::tr(L"Expand log", L"Развернуть журнал") : ui::tr(L"Collapse log", L"Свернуть журнал");
+        return cfg().ui.pianoCollapsed ? ui::tr(L"Expand keyboard", L"Развернуть клавиатуру") :
+            ui::tr(L"Collapse keyboard", L"Свернуть клавиатуру");
+    }
+
+    int log_top() {
+        return kPianoTop + kPianoHeaderHeight + (cfg().ui.pianoCollapsed ? 0 : kPianoHeight) + 8;
+    }
+
+    std::wstring stop_label() {
+        if (g.compact)
+            return ui::tr(L"Stop", L"Стоп");
+        return ui::tr(L"Stop all keys (", L"Остановить (") + widen(input::key_label(cfg().hotkeys.EMERGENCY_EXIT_KEY)) + L")";
     }
 
     bool is_on(int id) {
@@ -361,10 +435,11 @@ namespace {
         case ID_BTN_VELOCITY: return p.velocityKeys;
         case ID_BTN_SUSTAIN: return p.sustain != midi::SustainMode::Ignore;
         case ID_BTN_TRANSPOSEOUT: return p.outOfRange;
-        case ID_BTN_LEGIT: return cfg().legit.ENABLED;
+        case ID_BTN_LEGIT: return cfg().legit.enabled();
         case ID_BTN_MIDI2QWERTY: return live::active() && live::mode() == out::Mode::Keys;
         case ID_BTN_MIDICONNECT: return live::active() && live::mode() == out::Mode::MidiConnect;
-        case ID_BTN_PLAY: return playing();
+        case ID_BTN_PLAY: return playing() && !preview_mode();
+        case ID_BTN_PREVIEW: return playing() && preview_mode();
         case ID_CHK_SHUFFLE: return g.shuffle;
         case ID_BTN_LOOP: return g.loopMode != 0;
         case ID_CHK_GAME: return p.gameWindowOnly;
@@ -379,12 +454,22 @@ namespace {
     }
 
     void update_focusability() {
-        bool noActivate = live::active() || playing();
-        bool now = playing();
+        const bool active = playing();
+        const bool previewing = active && preview_mode();
+        const bool now = active && !previewing;
+        const bool cueAvailable = g.song && !g.loading && !live::active();
+        for (int id : { ID_BTN_INTRO, ID_BTN_REPEAT_NOTE, ID_BTN_ENDING, ID_BTN_FADE })
+            EnableWindow(GetDlgItem(g.wnd, id), cueAvailable && (id != ID_BTN_REPEAT_NOTE || !active));
+        const bool noActivate = live::active() || now || (!preview_mode() && g.player.cue_playing());
         if (now != g.wasPlaying) {
             g.wasPlaying = now;
-            SetDlgItemTextW(g.wnd, ID_BTN_PLAY, now ? L"Pause" : L"Play");
+            SetDlgItemTextW(g.wnd, ID_BTN_PLAY, play_label(now));
             redraw(ID_BTN_PLAY);
+        }
+        if (previewing != g.wasPreviewing) {
+            g.wasPreviewing = previewing;
+            SetDlgItemTextW(g.wnd, ID_BTN_PREVIEW, preview_label(previewing));
+            redraw(ID_BTN_PREVIEW);
         }
         LONG ex = GetWindowLongW(g.wnd, GWL_EXSTYLE);
         if (((ex & WS_EX_NOACTIVATE) != 0) == noActivate)
@@ -430,9 +515,26 @@ namespace {
         if (dis->itemID == static_cast<UINT>(-1) || dis->itemID >= g.shown.size())
             return;
         const Item& it = g.items[g.shown[dis->itemID]];
-        const int icon = S(12), cy = (rc.top + rc.bottom) / 2, ix = rc.left + S(6);
-        if (it.folder)
+        const int icon = S(12), cy = (rc.top + rc.bottom) / 2;
+        const int ix = rc.left + S(20 + 13 * std::min(it.depth, 9));
+        if (it.folder) {
+            const bool expanded = g.searchQuery.empty() ? g.expanded.contains(it.path) : !g.collapsedSearch.contains(it.path);
+            const int x = ix - S(11), d = S(3);
+            POINT triangle[3] = { { x - d, cy - d }, { x + d, cy }, { x - d, cy + d } };
+            if (expanded) {
+                triangle[1] = { x + d, cy - d };
+                triangle[2] = { x, cy + d };
+            }
+            COLORREF color = sel ? p.selectText : p.fieldText;
+            SetDCBrushColor(hdc, color);
+            SetDCPenColor(hdc, color);
+            HGDIOBJ brush = SelectObject(hdc, GetStockObject(DC_BRUSH));
+            HGDIOBJ pen = SelectObject(hdc, GetStockObject(DC_PEN));
+            Polygon(hdc, triangle, 3);
+            SelectObject(hdc, pen);
+            SelectObject(hdc, brush);
             draw_folder(hdc, ix, cy - icon / 2, icon, icon - S(1), p.folder);
+        }
         else if (it.favorite)
             draw_star(hdc, ix + icon / 2, cy, icon / 2 + S(1), p.star);
         RECT t = rc;
@@ -441,9 +543,12 @@ namespace {
         SetBkMode(hdc, TRANSPARENT);
         SetTextColor(hdc, sel ? p.selectText : p.fieldText);
         HGDIOBJ old = SelectObject(hdc, ui::font(g.dpi, 12, FW_NORMAL));
-        std::wstring name = it.name == L".." ? std::wstring(L"Back") : it.name;
-        DrawTextW(hdc, name.c_str(), -1, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DrawTextW(hdc, it.name.c_str(), -1, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(hdc, old);
+        if ((dis->itemState & ODS_FOCUS) && !(dis->itemState & ODS_NOFOCUSRECT)) {
+            InflateRect(&rc, -1, -1);
+            DrawFocusRect(hdc, &rc);
+        }
     }
 
     HWND control(const wchar_t* cls, const wchar_t* text, DWORD style, int id = 0, DWORD ex = 0) {
@@ -454,7 +559,16 @@ namespace {
     }
 
     HWND button(const wchar_t* text, int id) {
-        return control(L"button", text, BS_OWNERDRAW, id);
+        return control(L"button", text, BS_OWNERDRAW | WS_TABSTOP, id);
+    }
+
+    void caption(HWND control, const wchar_t* english, const wchar_t* russianText) {
+        g.captions.push_back({ control, english, russianText });
+        SetWindowTextW(control, ui::tr(english, russianText));
+    }
+
+    void button(const wchar_t* english, const wchar_t* russianText, int id) {
+        caption(button(L"", id), english, russianText);
     }
 
     void apply_fonts() {
@@ -466,7 +580,7 @@ namespace {
         SendMessageW(g.list, LB_SETITEMHEIGHT, 0, S(20));
         SendMessageW(g.search, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(4), S(4)));
         SendMessageW(g.log, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(S(4), S(4)));
-        for (ui::Slider* s : { &g.seek, &g.cutoff, &g.opacity })
+        for (ui::Slider* s : { &g.seek, &g.previewVolume, &g.cutoff, &g.opacity })
             s->set_dpi(g.dpi);
         g.piano.set_dpi(g.dpi);
         g.visual.set_dpi(g.dpi);
@@ -508,6 +622,11 @@ namespace {
         const int W = rc.right, H = rc.bottom;
         if (W <= 0 || H <= 0)
             return;
+        const bool showLog = !g.compact && !cfg().ui.logCollapsed;
+        const bool showPiano = !g.compact && !cfg().ui.pianoCollapsed;
+        ShowWindow(g.log, showLog ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(GetDlgItem(g.wnd, ID_BTN_CLEARLOG), showLog ? SW_SHOWNA : SW_HIDE);
+        ShowWindow(g.piano.hwnd(), showPiano ? SW_SHOWNA : SW_HIDE);
         HDWP dw = BeginDeferWindowPos(64);
         auto put = [&](HWND h, int x, int y, int w, int hh) {
             if (h && dw)
@@ -521,20 +640,53 @@ namespace {
             put(h, x, y, w, hh);
             g.frames.push_back({ x - 1, y - 1, x + w + 1, y + hh + 1 });
         };
+        auto playback_sliders = [&](int x, int width) {
+            const int y = S(136), h = S(24), volumeX = x + width - S(187);
+            put(g.seek.hwnd(), x - S(6), y, width - S(186), h);
+            put(g.previewVolumeLabel, volumeX, y, S(76), h);
+            put(g.previewVolume.hwnd(), volumeX + S(74), y, S(81), h);
+            put(g.previewVolumeValue, volumeX + S(155), y, S(36), h);
+        };
 
         const int m = S(8), gap = S(4), bh = S(24);
-        const int top = S(334);
-        const int lw = S(232);
+        const int top = S(364);
+        const int lw = g.compact ? std::clamp(W - S(648), S(152), S(360)) : S(232);
+        const int lx = m + S(8), liw = lw - S(16);
+        const int x0 = m + lw + S(8), rw = W - x0 - m;
+        auto cue_buttons = [&](int x, int width) {
+            const int ids[] = { ID_BTN_INTRO, ID_BTN_REPEAT_NOTE, ID_BTN_ENDING, ID_BTN_FADE };
+            const int available = width - 3 * gap;
+            for (int i = 0; i < 4; ++i)
+                at(ids[i], x + i * gap + i * available / 4, S(164), (i + 1) * available / 4 - i * available / 4, bh);
+        };
         if (g.compact) {
-            const int rw = W - 2 * m, nx = m + S(10), nw = rw - S(20), vw = S(196);
-            panel(L"Now Playing", m, S(6), rw, S(158));
-            at(ID_BTN_COMPACT, m + rw - S(78), S(7), S(70), S(18));
+            panel(ui::tr(L"Library", L"Треки"), m, S(6), lw, S(188));
+            const bool narrowLibrary = lw < S(198);
+            if (narrowLibrary) {
+                const int buttonWidth = (liw - gap) / 2;
+                at(ID_BTN_REFRESH, lx, S(164), buttonWidth, bh);
+                at(ID_BTN_LOAD, lx + buttonWidth + gap, S(164), liw - buttonWidth - gap, bh);
+            }
+            else {
+                at(ID_BTN_REFRESH, m + lw - S(148), S(7), S(72), S(18));
+                at(ID_BTN_LOAD, m + lw - S(72), S(7), S(64), S(18));
+            }
+            frame(g.search, lx, S(28), liw, S(22));
+            frame(g.list, lx, S(56), liw, S(narrowLibrary ? 102 : 130));
+
+            const int nx = x0 + S(10), nw = rw - S(20), vw = S(196);
+            panel(ui::tr(L"Now Playing", L"Воспроизведение"), x0, S(6), rw, S(188));
+            at(ID_BTN_COMPACT, x0 + rw - S(78), S(7), S(70), S(18));
+            at(ID_BTN_PREVIEW, x0 + rw - S(184), S(7), S(100), S(18));
+            at(ID_BTN_STOP, x0 + rw - S(250), S(7), S(60), S(18));
+            at(ID_BTN_LANGUAGE, x0 + rw - S(308), S(7), S(52), S(18));
+            at(ID_BTN_LEGIT, x0 + rw - S(390), S(7), S(76), S(18));
             g.screens.clear();
             g.screens.push_back({ nx, S(26), nx + nw, S(98) });
             put(g.lcd.hwnd(), nx + S(1), S(27), nw - vw - S(9), S(70));
             put(g.visual.hwnd(), nx + nw - vw - S(8), S(33), vw, S(58));
             const struct { int id; HWND h; int w; int after; } transport[] = {
-                { ID_BTN_PREV, nullptr, 46, 0 }, { ID_BTN_PLAY, nullptr, 54, 0 }, { ID_BTN_NEXT, nullptr, 46, 0 }, { ID_BTN_RESTART, nullptr, 54, 0 },
+                { ID_BTN_PREV, nullptr, 34, 0 }, { ID_BTN_PLAY, nullptr, 82, 0 }, { ID_BTN_NEXT, nullptr, 34, 0 }, { ID_BTN_RESTART, nullptr, 54, 0 },
                 { ID_BTN_REW, nullptr, 40, 0 }, { ID_BTN_SKIP, nullptr, 40, 10 },
                 { 0, g.tempoLabel, 44, 0 }, { ID_BTN_SPEEDDN, nullptr, 24, 0 }, { 0, g.speed, 42, 0 }, { ID_BTN_SPEEDUP, nullptr, 24, 10 },
                 { 0, g.keyLabel, 28, 0 }, { ID_BTN_KEYDN, nullptr, 24, 0 }, { 0, g.keyValue, 34, 0 }, { ID_BTN_KEYUP, nullptr, 24, 0 },
@@ -547,27 +699,31 @@ namespace {
                     put(t.h, bx, S(104), S(t.w), S(26));
                 bx += S(t.w) + gap + S(t.after);
             }
-            put(g.seek.hwnd(), nx - S(6), S(136), nw + S(12), S(24));
+            playback_sliders(nx, nw);
+            cue_buttons(nx, nw);
             if (dw)
                 EndDeferWindowPos(dw);
             InvalidateRect(g.wnd, nullptr, TRUE);
             return;
         }
-        panel(L"Library", m, S(6), lw, top - S(6));
-        const int lx = m + S(8), liw = lw - S(16);
+        panel(ui::tr(L"Library", L"Треки"), m, S(6), lw, top - S(6));
+        at(ID_BTN_IMPORT_FOLDER, m + lw - S(180), S(7), S(82), S(18));
+        at(ID_BTN_NEW_PLAYLIST, m + lw - S(92), S(7), S(84), S(18));
         frame(g.search, lx, S(28), liw, S(22));
         put(g.sortCombo, lx, S(56), S(136), S(300));
         at(ID_BTN_REFRESH, lx + S(140), S(55), liw - S(140), bh);
-        frame(g.list, lx, S(85), liw, S(207));
-        at(ID_BTN_PREV, lx, S(300), S(50), bh);
-        at(ID_BTN_NEXT, lx + S(54), S(300), S(50), bh);
-        const int sw = (liw - S(108) - gap) / 2;
-        at(ID_CHK_SHUFFLE, lx + S(108), S(300), sw, bh);
-        at(ID_BTN_LOOP, lx + S(108) + sw + gap, S(300), liw - S(108) - sw - gap, bh);
+        frame(g.list, lx, S(85), liw, S(237));
+        const int nav = S(ui::russian() ? 43 : 50);
+        const int modes = 2 * (nav + gap), sw = (liw - modes - gap) / 2;
+        at(ID_BTN_PREV, lx, S(330), nav, bh);
+        at(ID_BTN_NEXT, lx + nav + gap, S(330), nav, bh);
+        at(ID_CHK_SHUFFLE, lx + modes, S(330), sw, bh);
+        at(ID_BTN_LOOP, lx + modes + sw + gap, S(330), liw - modes - sw - gap, bh);
 
-        const int x0 = m + lw + S(8), rw = W - x0 - m;
-        panel(L"Now Playing", x0, S(6), rw, S(158));
+        panel(ui::tr(L"Now Playing", L"Воспроизведение"), x0, S(6), rw, S(188));
         at(ID_BTN_COMPACT, x0 + rw - S(78), S(7), S(70), S(18));
+        at(ID_BTN_PREVIEW, x0 + rw - S(184), S(7), S(100), S(18));
+        at(ID_BTN_LANGUAGE, x0 + rw - S(242), S(7), S(52), S(18));
         const int nx = x0 + S(10), nw = rw - S(20);
         const int vw = S(196);
         g.screens.clear();
@@ -575,7 +731,7 @@ namespace {
         put(g.lcd.hwnd(), nx + S(1), S(27), nw - vw - S(9), S(70));
         put(g.visual.hwnd(), nx + nw - vw - S(8), S(33), vw, S(58));
         const struct { int id; HWND h; int w; int after; } transport[] = {
-            { ID_BTN_LOAD, nullptr, 46, 0 }, { ID_BTN_PLAY, nullptr, 54, 0 }, { ID_BTN_RESTART, nullptr, 54, 0 },
+            { ID_BTN_LOAD, nullptr, ui::russian() ? 60 : 46, 0 }, { ID_BTN_PLAY, nullptr, 82, 0 }, { ID_BTN_RESTART, nullptr, 54, 0 },
             { ID_BTN_REW, nullptr, 40, 0 }, { ID_BTN_SKIP, nullptr, 40, 10 },
             { 0, g.tempoLabel, 44, 0 }, { ID_BTN_SPEEDDN, nullptr, 24, 0 }, { 0, g.speed, 42, 0 }, { ID_BTN_SPEEDUP, nullptr, 24, 10 },
             { 0, g.keyLabel, 28, 0 }, { ID_BTN_KEYDN, nullptr, 24, 0 }, { 0, g.keyValue, 34, 0 }, { ID_BTN_KEYUP, nullptr, 24, 0 },
@@ -588,14 +744,15 @@ namespace {
                 put(t.h, bx, S(104), S(t.w), S(26));
             bx += S(t.w) + gap + S(t.after);
         }
-        put(g.seek.hwnd(), nx - S(6), S(136), nw + S(12), S(24));
+        playback_sliders(nx, nw);
+        cue_buttons(nx, nw);
 
-        const int gy = S(170), gh = top - gy;
+        const int gy = S(200), gh = top - gy;
         const int wOut = S(228), wLive = (rw - wOut - 2 * S(6)) / 2, wWin = rw - wOut - wLive - 2 * S(6);
         const int ox = x0, lvx = ox + wOut + S(6), wx = lvx + wLive + S(6);
-        panel(L"Output", ox, gy, wOut, gh);
-        panel(L"Live MIDI", lvx, gy, wLive, gh);
-        panel(L"Window", wx, gy, wWin, gh);
+        panel(ui::tr(L"Output", L"Вывод"), ox, gy, wOut, gh);
+        panel(ui::tr(L"Live MIDI", L"Вход MIDI"), lvx, gy, wLive, gh);
+        panel(ui::tr(L"Window", L"Окно"), wx, gy, wWin, gh);
         const int r1 = gy + S(21), r2 = gy + S(49), r3 = gy + S(77), r4 = gy + S(105), r5 = gy + S(133);
         {
             const int x = ox + S(8), w = wOut - S(16);
@@ -628,20 +785,28 @@ namespace {
             at(ID_CHK_GAME, x, r1, w, bh);
             at(ID_CHK_TOP, x, r2, half, bh);
             at(ID_CHK_DARK, x + half + gap, r2, w - half - gap, bh);
-            put(g.opacityLabel, x, r3, S(48), bh);
-            put(g.opacity.hwnd(), x + S(48), r3, w - S(48), bh);
+            const int labelWidth = S(ui::russian() ? 84 : 48);
+            put(g.opacityLabel, x, r3, labelWidth, bh);
+            put(g.opacity.hwnd(), x + labelWidth, r3, w - labelWidth, bh);
             at(ID_BTN_FOLDER, x, r4, w, bh);
             at(ID_BTN_STOP, x, r5, w, bh);
         }
 
-        const int statusH = S(22);
-        const int logY = S(532);
-        const int logH = H - statusH - S(6) - logY;
+        const int statusH = S(kStatusHeight);
+        const int logBottom = H - statusH - S(kBottomGap);
+        const int logY = S(log_top());
+        const int logH = logBottom - logY;
         frame(g.tracks.GetWindowHandle(), m + 1, top + S(7), W - 2 * m - 2, S(122));
-        frame(g.piano.hwnd(), m + 1, top + S(136), W - 2 * m - 2, S(54));
-        panel(L"Log", m, logY, W - 2 * m, logH);
-        frame(g.log, m + S(8), logY + S(22), W - 2 * m - S(16) - S(78), logH - S(30));
-        at(ID_BTN_CLEARLOG, W - m - S(8) - S(72), logY + S(22), S(72), bh);
+        panel(ui::tr(L"Keyboard", L"Клавиатура"), m, S(kPianoTop), W - 2 * m, S(kPianoHeaderHeight));
+        at(ID_BTN_TOGGLE_PIANO, W - m - S(30), S(kPianoTop) + S(2), S(24), S(18));
+        if (showPiano)
+            frame(g.piano.hwnd(), m + 1, S(kPianoTop + kPianoHeaderHeight), W - 2 * m - 2, S(kPianoHeight));
+        panel(ui::tr(L"Log", L"Журнал"), m, logY, W - 2 * m, logH);
+        at(ID_BTN_TOGGLE_LOG, W - m - S(30), logY + S(3), S(24), S(18));
+        if (showLog) {
+            frame(g.log, m + S(8), logY + S(22), W - 2 * m - S(16), logH - S(30));
+            at(ID_BTN_CLEARLOG, W - m - S(64), logY + S(3), S(30), S(18));
+        }
         put(g.status.hwnd(), 0, H - statusH, W, statusH);
         if (dw)
             EndDeferWindowPos(dw);
@@ -689,99 +854,85 @@ namespace {
         EndPaint(wnd, &ps);
     }
 
+    bool favorites_folder(const fs::path& folder) {
+        return folder.parent_path() == kLibrary && _wcsicmp(folder.filename().c_str(), L"favorite") == 0;
+    }
+
     bool favorite(const Item& item) {
         if (item.folder)
             return false;
-        if (item.path.parent_path().filename() == L"favorite")
+        if (favorites_folder(item.path.parent_path()))
             return true;
         std::error_code ec;
-        return fs::exists(fs::path(L"midi") / L"favorite" / item.path.filename(), ec);
+        return fs::exists(kLibrary / L"favorite" / item.path.filename(), ec);
     }
 
-    void scan_folder() {
-        g.items.clear();
+    bool song_file(const fs::path& path) {
+        const auto ext = path.extension();
+        return _wcsicmp(ext.c_str(), L".mid") == 0 || _wcsicmp(ext.c_str(), L".midi") == 0 ||
+            _wcsicmp(ext.c_str(), L".rmi") == 0 || _wcsicmp(ext.c_str(), L".kar") == 0 || is_note_sequence_file(path);
+    }
+
+    std::wstring lowercase(std::wstring text) {
+        if (!text.empty())
+            CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
+        return text;
+    }
+
+    std::vector<Item> read_folder(const fs::path& folder, int depth) {
+        std::vector<Item> items;
         std::error_code ec;
-        if (!fs::is_directory(g.dir, ec)) {
-            say("[Scan] '%s' not found.", narrow(g.dir.wstring()).c_str());
-            return;
-        }
-        if (!fs::equivalent(g.dir, L"midi", ec))
-            g.items.push_back({ L"..", g.dir.parent_path(), true, false, 0 });
-        for (const auto& entry : fs::directory_iterator(g.dir, ec)) {
+        for (auto it = fs::directory_iterator(folder, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            const auto& entry = *it;
             Item item;
             item.name = entry.path().filename().wstring();
             item.path = entry.path();
-            item.folder = entry.is_directory(ec);
+            item.depth = depth;
+            const DWORD attributes = GetFileAttributesW(item.path.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES)
+                continue;
+            item.folder = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            if (item.folder && ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                (depth == 0 && lowercase(item.name).starts_with(kImportPrefix))))
+                continue;
             if (!item.folder) {
-                std::wstring ext = entry.path().extension().wstring();
-                for (wchar_t& c : ext)
-                    c = static_cast<wchar_t>(towlower(c));
-                if (ext != L".mid" && ext != L".midi" && ext != L".rmi" && ext != L".kar")
+                if (!song_file(item.path))
                     continue;
-                auto ft = fs::last_write_time(entry.path(), ec);
-                auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-                    ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now());
-                item.written = std::chrono::system_clock::to_time_t(sys);
+                std::error_code timeError;
+                auto ft = fs::last_write_time(entry.path(), timeError);
+                if (!timeError)
+                    item.written = std::chrono::system_clock::to_time_t(std::chrono::clock_cast<std::chrono::system_clock>(ft));
                 item.favorite = favorite(item);
             }
-            g.items.push_back(std::move(item));
+            items.push_back(std::move(item));
         }
         const int mode = cfg().ui.sortMode;
         auto byName = [&](const Item& a, const Item& b) {
             int c = _wcsicmp(a.name.c_str(), b.name.c_str());
             return mode == 1 ? c > 0 : c < 0;
         };
-        std::stable_sort(g.items.begin(), g.items.end(), [&](const Item& a, const Item& b) {
-            int ra = a.name == L".." ? 0 : a.folder ? 1 : 2, rb = b.name == L".." ? 0 : b.folder ? 1 : 2;
-            if (ra != rb)
-                return ra < rb;
-            if (ra == 1)
+        std::stable_sort(items.begin(), items.end(), [&](const Item& a, const Item& b) {
+            if (a.folder != b.folder)
+                return a.folder;
+            if (a.folder)
                 return byName(a, b);
             if (a.favorite != b.favorite)
                 return a.favorite;
-            if (mode == 2)
+            if (a.written != b.written && mode == 2)
                 return a.written < b.written;
-            if (mode == 3)
+            if (a.written != b.written && mode == 3)
                 return a.written > b.written;
             return byName(a, b);
         });
+        return items;
     }
 
-    void fill_list() {
-        wchar_t query[256] = {};
-        GetWindowTextW(g.search, query, 256);
-        std::wstring q = query;
-        for (wchar_t& c : q)
-            c = static_cast<wchar_t>(towlower(c));
-        g.shown.clear();
-        g.songNo = g.songTotal = 0;
-        SendMessageW(g.list, WM_SETREDRAW, FALSE, 0);
-        SendMessageW(g.list, LB_RESETCONTENT, 0, 0);
-        for (int i = 0; i < static_cast<int>(g.items.size()); ++i) {
-            const Item& item = g.items[i];
-            if (!q.empty() && !item.folder) {
-                std::wstring n = item.name;
-                for (wchar_t& c : n)
-                    c = static_cast<wchar_t>(towlower(c));
-                if (n.find(q) == std::wstring::npos)
-                    continue;
-            }
-            SendMessageW(g.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.name.c_str()));
-            g.shown.push_back(i);
-            if (!item.folder)
-                ++g.songTotal;
-            if (!item.folder && g.song && item.path == g.song->path)
-                g.songNo = g.songTotal;
+    void scan_folder(const fs::path& folder, int depth = 0) {
+        for (const Item& item : read_folder(folder, depth)) {
+            g.items.push_back(item);
+            if (item.folder)
+                scan_folder(item.path, depth + 1);
         }
-        if (!g.shown.empty())
-            SendMessageW(g.list, LB_SETCURSEL, 0, 0);
-        SendMessageW(g.list, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(g.list, nullptr, TRUE);
-    }
-
-    void refresh_list() {
-        scan_folder();
-        fill_list();
     }
 
     int selected() {
@@ -789,47 +940,465 @@ namespace {
         return sel >= 0 && sel < static_cast<int>(g.shown.size()) ? g.shown[sel] : -1;
     }
 
-    void select_item(int item) {
-        auto it = std::find(g.shown.begin(), g.shown.end(), item);
-        if (it != g.shown.end())
-            SendMessageW(g.list, LB_SETCURSEL, it - g.shown.begin(), 0);
+    fs::path selected_path() {
+        const int index = selected();
+        return index < 0 ? fs::path{} : g.items[index].path;
     }
 
-    void toggle_favorite(int row) {
-        if (row < 0 || row >= static_cast<int>(g.shown.size()))
-            return;
-        Item& item = g.items[g.shown[row]];
-        if (item.folder)
-            return;
+    std::vector<const Item*> playlist_tracks(const fs::path& folder) {
+        std::vector<const Item*> tracks;
+        for (const Item& item : g.items)
+            if (!item.folder && item.path.parent_path() == folder)
+                tracks.push_back(&item);
+        return tracks;
+    }
+
+    void update_song_counters() {
+        const auto tracks = playlist_tracks(g.song ? g.song->path.parent_path() : kLibrary);
+        g.songTotal = static_cast<int>(tracks.size());
+        g.songNo = 0;
+        if (g.song) {
+            const auto song = std::find_if(tracks.begin(), tracks.end(), [](const Item* item) {
+                return item->path == g.song->path;
+            });
+            if (song != tracks.end())
+                g.songNo = static_cast<int>(song - tracks.begin()) + 1;
+        }
+    }
+
+    bool matches_search(fs::path path) {
+        if (g.searchQuery.empty())
+            return true;
+        for (; !path.empty() && path != kLibrary; path = path.parent_path())
+            if (lowercase(path.filename().wstring()).find(g.searchQuery) != std::wstring::npos)
+                return true;
+        return false;
+    }
+
+    void fill_list(fs::path preferred = {}) {
+        if (preferred.empty())
+            preferred = selected_path();
+        wchar_t query[256] = {};
+        GetWindowTextW(g.search, query, 256);
+        const std::wstring q = lowercase(query);
+        if (g.searchQuery != q) {
+            g.searchQuery = q;
+            g.collapsedSearch.clear();
+        }
+        std::set<fs::path> matches;
+        if (!q.empty()) {
+            for (const Item& item : g.items) {
+                if (!matches_search(item.path))
+                    continue;
+                for (fs::path path = item.path; path != kLibrary; path = path.parent_path())
+                    if (!matches.insert(path).second)
+                        break;
+            }
+        }
+        g.shown.clear();
+        int selection = 0, hiddenBelow = -1;
+        const int top = static_cast<int>(SendMessageW(g.list, LB_GETTOPINDEX, 0, 0));
+        SendMessageW(g.list, WM_SETREDRAW, FALSE, 0);
+        SendMessageW(g.list, LB_RESETCONTENT, 0, 0);
+        for (int i = 0; i < static_cast<int>(g.items.size()); ++i) {
+            const Item& item = g.items[i];
+            if (hiddenBelow >= 0 && item.depth > hiddenBelow)
+                continue;
+            hiddenBelow = -1;
+            if (!q.empty() && !matches.contains(item.path))
+                continue;
+            if (item.path == preferred)
+                selection = static_cast<int>(g.shown.size());
+            SendMessageW(g.list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.name.c_str()));
+            g.shown.push_back(i);
+            if (item.folder && (q.empty() ? !g.expanded.contains(item.path) : g.collapsedSearch.contains(item.path)))
+                hiddenBelow = item.depth;
+        }
+        if (!g.shown.empty()) {
+            SendMessageW(g.list, LB_SETTOPINDEX, std::min(top, static_cast<int>(g.shown.size()) - 1), 0);
+            SendMessageW(g.list, LB_SETCURSEL, selection, 0);
+        }
+        SendMessageW(g.list, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(g.list, nullptr, TRUE);
+    }
+
+    void refresh_list(fs::path preferred = {}) {
+        if (preferred.empty())
+            preferred = selected_path();
+        g.shown.clear();
+        g.items.clear();
+        scan_folder(kLibrary);
+        update_song_counters();
+        fill_list(preferred);
+    }
+
+    void toggle_folder(fs::path folder) {
+        auto& state = g.searchQuery.empty() ? g.expanded : g.collapsedSearch;
+        if (!state.erase(folder))
+            state.insert(folder);
+        fill_list(folder);
+    }
+
+    void reveal_folder(fs::path folder) {
+        for (; !folder.empty() && folder != kLibrary; folder = folder.parent_path()) {
+            g.expanded.insert(folder);
+            g.collapsedSearch.erase(folder);
+        }
+    }
+
+    void toggle_favorite(const fs::path& source) {
         std::error_code ec;
-        fs::path favDir = fs::path(L"midi") / L"favorite";
-        if (item.path.parent_path().filename() == L"favorite") {
-            fs::remove(item.path, ec);
+        const fs::path favDir = kLibrary / L"favorite";
+        const fs::path dest = favDir / source.filename();
+        if (source == dest || fs::exists(dest, ec))
+            fs::remove(dest, ec);
+        else if (!ec) {
+            fs::create_directories(favDir, ec);
             if (!ec)
-                item.path = fs::path(L"midi") / item.path.filename();
+                fs::copy_file(source, dest, fs::copy_options::none, ec);
+        }
+        if (ec)
+            say("[Library] Could not update Favorites: %s", ec.message().c_str());
+        refresh_list(source);
+    }
+
+    INT_PTR CALLBACK playlist_dialog(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_INITDIALOG) {
+            SetWindowLongPtrW(wnd, DWLP_USER, lp);
+            SetWindowTextW(wnd, ui::tr(L"New playlist", L"Новый плейлист"));
+            SetDlgItemTextW(wnd, IDC_PLAYLIST_LABEL, ui::tr(L"Playlist name", L"Имя плейлиста"));
+            SetDlgItemTextW(wnd, IDOK, ui::tr(L"Create", L"Создать"));
+            SetDlgItemTextW(wnd, IDCANCEL, ui::tr(L"Cancel", L"Отмена"));
+            SendDlgItemMessageW(wnd, IDC_PLAYLIST_NAME, EM_SETLIMITTEXT, 255, 0);
+            return TRUE;
+        }
+        if (msg != WM_COMMAND)
+            return FALSE;
+        if (LOWORD(wp) == IDCANCEL) {
+            EndDialog(wnd, IDCANCEL);
+            return TRUE;
+        }
+        if (LOWORD(wp) != IDOK)
+            return FALSE;
+        wchar_t text[256]{};
+        GetDlgItemTextW(wnd, IDC_PLAYLIST_NAME, text, static_cast<int>(std::size(text)));
+        const std::wstring name = text;
+        if (name.empty() || name.back() == L' ' || name.back() == L'.' ||
+            name.find_first_of(L"<>:\"/\\|?*") != std::wstring::npos ||
+            std::any_of(name.begin(), name.end(), [](wchar_t ch) { return ch < 32; })) {
+            MessageBoxW(wnd, ui::tr(L"Enter a valid Windows folder name.", L"Введите допустимое имя папки Windows."), ui::tr(L"New playlist", L"Новый плейлист"), MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        auto& folder = *reinterpret_cast<fs::path*>(GetWindowLongPtrW(wnd, DWLP_USER));
+        const bool reserved = folder == kLibrary &&
+            (_wcsicmp(name.c_str(), L"favorite") == 0 || lowercase(name).starts_with(kImportPrefix));
+        const fs::path target = folder / name;
+        std::error_code ec;
+        if (reserved || !fs::create_directory(target, ec)) {
+            const std::wstring message = ec ? ui::tr(L"Could not create the playlist. ", L"Не удалось создать плейлист. ") + widen(ec.message())
+                : ui::tr(L"This name is already used or reserved in this folder.", L"Это имя уже занято или зарезервировано.");
+            MessageBoxW(wnd, message.c_str(), ui::tr(L"New playlist", L"Новый плейлист"), MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        folder = target;
+        EndDialog(wnd, IDOK);
+        return TRUE;
+    }
+
+    fs::path new_playlist(fs::path parent) {
+        const INT_PTR result = DialogBoxParamW(g.inst, MAKEINTRESOURCEW(IDD_NEW_PLAYLIST), g.wnd, playlist_dialog,
+            reinterpret_cast<LPARAM>(&parent));
+        if (result == -1)
+            say("[Library] Could not open the New playlist dialog.");
+        if (result != IDOK)
+            return {};
+        reveal_folder(parent);
+        SetWindowTextW(g.search, L"");
+        refresh_list(parent);
+        return parent;
+    }
+
+    void add_to_playlist(const fs::path& source, const fs::path& folder) {
+        const fs::path target = folder / source.filename();
+        std::error_code ec;
+        if (!fs::copy_file(source, target, fs::copy_options::none, ec)) {
+            const std::wstring message = source == target || ec == std::errc::file_exists
+                ? ui::tr(L"This playlist already has a MIDI file with that name.", L"В плейлисте уже есть MIDI-файл с таким именем.")
+                : ui::tr(L"Could not add MIDI to the playlist. ", L"Не удалось добавить MIDI в плейлист. ") + widen(ec.message());
+            MessageBoxW(g.wnd, message.c_str(), ui::tr(L"Add to playlist", L"Добавить в плейлист"), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        reveal_folder(folder);
+        SetWindowTextW(g.search, L"");
+        refresh_list(target);
+    }
+
+    HRESULT pick_import_folder(fs::path& path) {
+        const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (FAILED(initialized))
+            return initialized;
+        struct ComApartment {
+            ~ComApartment() { CoUninitialize(); }
+        } apartment;
+
+        Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+        HRESULT hr = CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(dialog.GetAddressOf()));
+        if (FAILED(hr))
+            return hr;
+        FILEOPENDIALOGOPTIONS options{};
+        if (SUCCEEDED(hr = dialog->GetOptions(&options)))
+            hr = dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        if (FAILED(hr))
+            return hr;
+        dialog->SetTitle(ui::tr(L"Import MIDI folder as a playlist", L"Импорт папки MIDI в плейлист"));
+        dialog->SetOkButtonLabel(ui::tr(L"Import", L"Импорт"));
+        if (FAILED(hr = dialog->Show(g.wnd)))
+            return hr;
+        Microsoft::WRL::ComPtr<IShellItem> item;
+        if (FAILED(hr = dialog->GetResult(item.GetAddressOf())))
+            return hr;
+        PWSTR name = nullptr;
+        if (FAILED(hr = item->GetDisplayName(SIGDN_FILESYSPATH, &name)))
+            return hr;
+        const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> selected(name, CoTaskMemFree);
+        path = selected.get();
+        return S_OK;
+    }
+
+    struct ImportStaging {
+        fs::path directory;
+        fs::path library;
+
+        ~ImportStaging() {
+            if (directory.empty())
+                return;
+            std::error_code ec;
+            const fs::path resolved = fs::canonical(directory, ec);
+            if (!ec && resolved.parent_path() == library && resolved.filename().wstring().starts_with(kImportPrefix))
+                fs::remove_all(resolved, ec);
+        }
+    };
+
+    ImportedPlaylist import_playlist(const fs::path& selected) {
+        const fs::path name = selected.filename();
+        ImportedPlaylist result;
+        if (name.empty() || _wcsicmp(name.c_str(), L"favorite") == 0 || lowercase(name.wstring()).starts_with(kImportPrefix)) {
+            result.error = ui::tr(L"Choose a named folder that can be used as a playlist.", L"Выберите папку с именем, которое можно использовать для плейлиста.");
+            return result;
+        }
+
+        const fs::path source = fs::canonical(selected);
+        const fs::path library = fs::canonical(kLibrary);
+        const auto shared = std::mismatch(source.begin(), source.end(), library.begin(), library.end(),
+            [](const fs::path& a, const fs::path& b) {
+                return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+            });
+        if (shared.first == source.end()) {
+            result.error = ui::tr(L"Choose a folder that does not contain the MIDI++ library.", L"Выберите папку, которая находится вне библиотеки MIDI++ и не содержит её.");
+            return result;
+        }
+        result.folder = kLibrary / name;
+        const fs::path destination = library / name;
+        if (fs::exists(fs::symlink_status(destination))) {
+            result.error = ui::tr(L"A playlist or file with this name already exists in the library.", L"В библиотеке уже есть плейлист или файл с таким именем.");
+            return result;
+        }
+
+        const fs::path temporary = library / (kImportPrefix + std::to_wstring(GetCurrentProcessId()) +
+            L"-" + std::to_wstring(GetTickCount64()));
+        if (!fs::create_directory(temporary)) {
+            result.error = ui::tr(L"Could not prepare a temporary folder for the import.", L"Не удалось подготовить временную папку для импорта.");
+            return result;
+        }
+        ImportStaging staging{ temporary, library };
+        for (auto it = fs::recursive_directory_iterator(source); it != fs::recursive_directory_iterator(); ++it) {
+            if (g.cancelImport.load())
+                return {};
+            const auto& entry = *it;
+            const DWORD attrs = GetFileAttributesW(entry.path().c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES)
+                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Reading the source folder");
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+                WIN32_FIND_DATAW data{};
+                const HANDLE found = FindFirstFileW(entry.path().c_str(), &data);
+                if (found == INVALID_HANDLE_VALUE)
+                    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "Reading a linked item");
+                FindClose(found);
+                if (IsReparseTagNameSurrogate(data.dwReserved0)) {
+                    it.disable_recursion_pending();
+                    continue;
+                }
+            }
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) || !song_file(entry.path()))
+                continue;
+            const fs::path copied = staging.directory / entry.path().lexically_relative(source);
+            fs::create_directories(copied.parent_path());
+            fs::copy_file(entry.path(), copied, fs::copy_options::none);
+            ++result.tracks;
+        }
+        if (!result.tracks) {
+            result.error = ui::tr(L"No supported song files were found in this folder.", L"В папке нет треков поддерживаемого формата.");
+            return result;
+        }
+        if (g.cancelImport.load())
+            return {};
+        if (!MoveFileW(staging.directory.c_str(), destination.c_str())) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) {
+                result.error = ui::tr(L"A playlist or file with this name already exists in the library.", L"В библиотеке уже есть плейлист или файл с таким именем.");
+                return result;
+            }
+            throw std::system_error(static_cast<int>(error), std::system_category(), "Saving the imported playlist");
+        }
+        staging.directory.clear();
+        return result;
+    }
+
+    void start_import() {
+        if (g.importer.joinable())
+            return;
+        fs::path source;
+        const HRESULT hr = pick_import_folder(source);
+        if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED))
+            return;
+        if (FAILED(hr)) {
+            MessageBoxW(g.wnd, ui::tr(L"Could not open the folder picker.", L"Не удалось открыть выбор папки."),
+                ui::tr(L"Import folder", L"Импорт папки"), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        g.cancelImport.store(false);
+        g.importer = std::thread([source, wnd = g.wnd] {
+            try {
+                g.importResult = import_playlist(source);
+            }
+            catch (const std::exception& error) {
+                g.importResult = { {}, 0, ui::tr(L"Could not import the folder. ", L"Не удалось импортировать папку. ") + widen(error.what()) };
+            }
+            PostMessageW(wnd, WM_APP_IMPORTED, 0, 0);
+        });
+        HWND button = GetDlgItem(g.wnd, ID_BTN_IMPORT_FOLDER);
+        SetWindowTextW(button, ui::tr(L"Importing...", L"Импорт…"));
+        EnableWindow(button, FALSE);
+        say("[Library] Importing %s", narrow(source.filename().wstring()).c_str());
+    }
+
+    void finish_import() {
+        if (!g.importer.joinable())
+            return;
+        g.importer.join();
+        HWND button = GetDlgItem(g.wnd, ID_BTN_IMPORT_FOLDER);
+        SetWindowTextW(button, ui::tr(L"Import folder", L"Из папки"));
+        EnableWindow(button, TRUE);
+        const auto result = std::move(g.importResult);
+        if (!result.error.empty()) {
+            MessageBoxW(g.wnd, result.error.c_str(), ui::tr(L"Import folder", L"Импорт папки"), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        if (result.folder.empty())
+            return;
+        reveal_folder(result.folder);
+        SetWindowTextW(g.search, L"");
+        refresh_list(result.folder);
+        say("[Library] Imported %zu tracks into %s", result.tracks, narrow(result.folder.filename().wstring()).c_str());
+    }
+
+    std::wstring menu_text(std::wstring text) {
+        for (size_t pos = 0; (pos = text.find(L'&', pos)) != std::wstring::npos; pos += 2)
+            text.insert(pos, 1, L'&');
+        return text;
+    }
+
+    void library_menu(int row, POINT point) {
+        constexpr UINT newId = 1, favoriteId = 2, toggleId = 3, firstFolderId = 10;
+        const Item* item = row >= 0 && row < static_cast<int>(g.shown.size()) ? &g.items[g.shown[row]] : nullptr;
+        const fs::path path = item ? item->path : fs::path{};
+        const bool isFolder = item && item->folder;
+        HMENU menu = CreatePopupMenu();
+        if (!menu)
+            return;
+        std::vector<fs::path> destinations;
+        if (item && !isFolder) {
+            AppendMenuW(menu, MF_STRING, favoriteId, item->favorite ? ui::tr(L"Remove from Favorites", L"Убрать из избранного") : ui::tr(L"Add to Favorites", L"Добавить в избранное"));
+            HMENU playlists = CreatePopupMenu();
+            if (playlists) {
+                AppendMenuW(playlists, MF_STRING, newId, ui::tr(L"New playlist...", L"Новый плейлист…"));
+                for (const Item& folder : g.items) {
+                    if (!folder.folder || favorites_folder(folder.path) || folder.path == path.parent_path())
+                        continue;
+                    const std::wstring label = menu_text(folder.path.lexically_relative(kLibrary).wstring());
+                    if (AppendMenuW(playlists, MF_STRING, firstFolderId + destinations.size(), label.c_str()))
+                        destinations.push_back(folder.path);
+                }
+                if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(playlists), ui::tr(L"Add to playlist", L"Добавить в плейлист")))
+                    DestroyMenu(playlists);
+            }
         }
         else {
-            fs::path dest = favDir / item.path.filename();
-            if (fs::exists(dest, ec)) {
-                fs::remove(dest, ec);
-            }
-            else {
-                fs::create_directories(favDir, ec);
-                fs::copy_file(item.path, dest, fs::copy_options::overwrite_existing, ec);
+            AppendMenuW(menu, MF_STRING, newId, isFolder ? ui::tr(L"New subfolder...", L"Новая подпапка…") : ui::tr(L"New playlist...", L"Новый плейлист…"));
+            if (isFolder) {
+                const bool expanded = g.searchQuery.empty() ? g.expanded.contains(path) : !g.collapsedSearch.contains(path);
+                AppendMenuW(menu, MF_STRING, toggleId, expanded ? ui::tr(L"Collapse", L"Свернуть") : ui::tr(L"Expand", L"Раскрыть"));
             }
         }
-        item.favorite = favorite(item);
-        RECT r{};
-        SendMessageW(g.list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&r));
-        InvalidateRect(g.list, &r, TRUE);
-        SendMessageW(g.list, LB_SETCURSEL, row, 0);
+        const UINT command = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x, point.y, 0, g.wnd, nullptr));
+        DestroyMenu(menu);
+        if (command == newId) {
+            fs::path folder = new_playlist(isFolder ? path : kLibrary);
+            if (!path.empty() && !isFolder && !folder.empty())
+                add_to_playlist(path, folder);
+        }
+        else if (command == favoriteId)
+            toggle_favorite(path);
+        else if (command == toggleId)
+            toggle_folder(path);
+        else if (command >= firstFolderId && command - firstFolderId < destinations.size())
+            add_to_playlist(path, destinations[command - firstFolderId]);
     }
 
     LRESULT CALLBACK list_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-        if (msg == WM_RBUTTONDOWN) {
-            LRESULT r = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lp);
-            if (!HIWORD(r))
-                toggle_favorite(LOWORD(r));
+        if (msg == WM_CONTEXTMENU) {
+            POINT point{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            int row = -1;
+            if (point.x == -1 && point.y == -1) {
+                row = static_cast<int>(SendMessageW(hwnd, LB_GETCURSEL, 0, 0));
+                RECT rect{};
+                if (row >= 0)
+                    SendMessageW(hwnd, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&rect));
+                point = { rect.left + S(12), rect.bottom };
+                ClientToScreen(hwnd, &point);
+            }
+            else {
+                POINT client = point;
+                ScreenToClient(hwnd, &client);
+                const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(client.x, client.y));
+                if (!HIWORD(hit)) {
+                    row = LOWORD(hit);
+                    SendMessageW(hwnd, LB_SETCURSEL, row, 0);
+                }
+            }
+            library_menu(row, point);
+            return 0;
+        }
+        if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+            const LRESULT hit = SendMessageW(hwnd, LB_ITEMFROMPOINT, 0, lp);
+            const size_t row = LOWORD(hit);
+            if (!HIWORD(hit) && row < g.shown.size()) {
+                const Item& item = g.items[g.shown[row]];
+                const int indent = S(13 * std::min(item.depth, 9));
+                const int x = GET_X_LPARAM(lp);
+                if (item.folder && x >= indent && x < indent + S(19)) {
+                    if (msg == WM_LBUTTONDOWN) {
+                        SetFocus(hwnd);
+                        toggle_folder(item.path);
+                    }
+                    return 0;
+                }
+            }
+        }
+        if (msg == WM_KEYDOWN && wp == VK_RETURN) {
+            SendMessageW(g.wnd, WM_COMMAND, MAKEWPARAM(ID_LB_MIDI, LBN_DBLCLK), reinterpret_cast<LPARAM>(hwnd));
             return 0;
         }
         return DefSubclassProc(hwnd, msg, wp, lp);
@@ -845,7 +1414,7 @@ namespace {
                 sel = static_cast<int>(i);
         }
         if (g.devices.empty())
-            SendMessageW(g.devCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"No MIDI input devices"));
+            SendMessageW(g.devCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(ui::tr(L"No MIDI input devices", L"Нет MIDI-устройств")));
         SendMessageW(g.devCombo, CB_SETCURSEL, sel, 0);
     }
 
@@ -856,7 +1425,7 @@ namespace {
 
     void fill_curves() {
         SendMessageW(g.curveCombo, CB_RESETCONTENT, 0, 0);
-        for (const wchar_t* n : { L"Linear Coarse", L"Linear Fine", L"Improved Low Volume", L"Logarithmic", L"Exponential" })
+        for (const wchar_t* n : { ui::tr(L"Linear Coarse", L"Линейная"), ui::tr(L"Linear Fine", L"Линейная, точная"), ui::tr(L"Improved Low Volume", L"Мягкая динамика"), ui::tr(L"Logarithmic", L"Логарифмическая"), ui::tr(L"Exponential", L"Экспоненциальная") })
             SendMessageW(g.curveCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(n));
         for (const auto& c : cfg().playback.customVelocityCurves)
             SendMessageW(g.curveCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(widen(c.name).c_str()));
@@ -895,7 +1464,8 @@ namespace {
     void start_live(out::Mode m) {
         const live::Device* dev = chosen_device();
         if (!dev) {
-            MessageBoxW(g.wnd, L"No MIDI input device found.\nPlug in your keyboard or start loopMIDI / LoopBe, then press Refresh MIDI.",
+            MessageBoxW(g.wnd, ui::tr(L"No MIDI input device found.\nPlug in your keyboard or start loopMIDI / LoopBe, then press Refresh MIDI.",
+                L"MIDI-устройство не найдено.\nПодключите клавиатуру или запустите loopMIDI / LoopBe, затем нажмите «Обновить MIDI»."),
                 L"MIDI++", MB_OK | MB_ICONWARNING);
             return;
         }
@@ -908,7 +1478,7 @@ namespace {
             if (m == out::Mode::MidiConnect)
                 out::sink(m).end();
             say("[MIDI] Could not open %s: %s", narrow(dev->name).c_str(), narrow(err).c_str());
-            std::wstring text = L"Could not open " + dev->name + L":\n" + err;
+            std::wstring text = ui::tr(L"Could not open ", L"Не удалось открыть ") + dev->name + L":\n" + err;
             MessageBoxW(g.wnd, text.c_str(), L"MIDI++", MB_OK | MB_ICONERROR);
             return;
         }
@@ -949,6 +1519,8 @@ namespace {
 
     void apply_tracks() {
         apply_rows(g.tracks.Tracks(), g.liveRows);
+        if (!g.liveRows && preview_mode() && (playing() || g.player.cue_playing()))
+            g.player.release();
     }
 
     void show_live_rows(bool on) {
@@ -1009,35 +1581,36 @@ namespace {
     }
 
     void show_song() {
+        update_focusability();
+        update_song_counters();
         if (!g.song) {
-            g.lcd.set_text(g.loading ? L"Loading " + g.loadingPath.filename().wstring() + L"..." : std::wstring(L"No song loaded"),
-                L"Pick a MIDI file on the left and press Load, or double click it.");
+            const wchar_t* hint = ui::tr(L"Pick a track, then use Load or Preview audio.",
+                L"Выберите трек и нажмите «Загрузить» или «Прослушать».");
+            g.lcd.set_text(g.loading ? ui::tr(L"Loading ", L"Загрузка ") + g.loadingPath.filename().wstring() + L"..." : std::wstring(ui::tr(L"No song loaded", L"Трек не загружен")),
+                hint);
             return;
         }
         const Song& s = *g.song;
-        g.songNo = 0;
-        for (int i = 0, n = 0; i < static_cast<int>(g.shown.size()); ++i) {
-            const Item& item = g.items[g.shown[i]];
-            if (item.folder)
-                continue;
-            ++n;
-            if (item.path == s.path)
-                g.songNo = n;
-        }
         int active = 0;
         for (const auto& t : s.tracks)
             active += t.notes > 0;
-        std::wstring info = thousands(s.notes) + L" notes, " + std::to_wstring(active) + (active == 1 ? L" track, " : L" tracks, ");
+        std::wstring info = thousands(s.notes) + ui::tr(L" notes, ", L" нот, ") +
+            std::to_wstring(active) + (active == 1 ? ui::tr(L" track, ", L" дорожка, ") : ui::tr(L" tracks, ", L" дорожек, "));
         wchar_t bpm[32];
         swprintf_s(bpm, L"%.0f BPM", s.bpm);
         info += bpm;
         info += L", " + std::to_wstring(s.tsNum) + L"/" + std::to_wstring(s.tsDen) + L", " + fmt_time(s.length);
         if (s.peakNotesPerSec >= 2000)
             info += L", black MIDI";
-        if (cfg().legit.ENABLED)
-            info += L", legit";
+        if (s.performancePreset != midi::PerformancePreset::Original) {
+            std::wstring performance = PerformancePresetLabel(s.performancePreset);
+            if (s.skipped)
+                performance += ui::tr(L" · skipped ", L" · пропущено ") + thousands(s.skipped);
+            info = performance + L"  |  " + info;
+        }
         std::wstring title;
-        for (wchar_t ch : s.path.stem().wstring()) {
+        const auto name = is_note_sequence_file(s.path) ? s.path.stem().stem() : s.path.stem();
+        for (wchar_t ch : name.wstring()) {
             if (ch == L'_')
                 ch = L' ';
             if (ch != L' ' || (!title.empty() && title.back() != L' '))
@@ -1103,37 +1676,48 @@ namespace {
                     g.keyCost, narrow(thousands(static_cast<uint64_t>(1e6 / g.keyCost))).c_str());
             }
         }
+        if (preview_mode() && !live::active()) {
+            g.status.set(ui::tr(L"Preview  |  Windows piano", L"Прослушивание  |  Фортепиано Windows"),
+                thousands(static_cast<uint64_t>(g.notesPerSec)) + ui::tr(L" notes/s", L" нот/с"));
+            SetWindowTextW(g.latency, ui::tr(L"Live input off", L"MIDI-вход выключен"));
+            return;
+        }
         HWND t = input::target();
-        std::wstring left = L"Target: " + (t && IsWindow(t) ? widen(window_title(t)) : std::wstring(L"none"));
+        std::wstring left = ui::tr(L"Target: ", L"Окно: ") + (t && IsWindow(t) ? widen(window_title(t)) : std::wstring(ui::tr(L"none", L"нет")));
         const auto& p = cfg().playback;
-        left += p.output == midi::OutputMode::MidiConnect ? L"  |  MidiConnect" : (p.keys88 ? L"  |  88 keys" : L"  |  61 keys");
+        left += p.output == midi::OutputMode::MidiConnect ? L"  |  MidiConnect"
+            : p.keys88 ? ui::tr(L"  |  88 keys", L"  |  88 клавиш") : ui::tr(L"  |  61 keys", L"  |  61 клавиша");
         if (p.output != midi::OutputMode::MidiConnect && p.typedKeys)
-            left += L", typed";
+            left += ui::tr(L", typed", L", текст");
         int batch = g.player.batching();
-        left += L"  |  batching " + (batch ? std::to_wstring(batch) + L" ms" : std::wstring(L"off"));
+        left += ui::tr(L"  |  batching ", L"  |  группировка ") +
+            (batch ? std::to_wstring(batch) + ui::tr(L" ms", L" мс") : std::wstring(ui::tr(L"off", L"выкл.")));
         if (p.batchMs < 0)
-            left += L" (auto)";
+            left += ui::tr(L" (auto)", L" (авто)");
         wchar_t buf[96];
-        std::wstring right = thousands(static_cast<uint64_t>(g.notesPerSec)) + L" notes/s  |  " + thousands(static_cast<uint64_t>(g.keysPerSec)) + L" keys/s";
+        std::wstring right = thousands(static_cast<uint64_t>(g.notesPerSec)) + ui::tr(L" notes/s  |  ", L" нот/с  |  ") +
+            thousands(static_cast<uint64_t>(g.keysPerSec)) + ui::tr(L" keys/s", L" клавиш/с");
         if (g.merged >= 0.5) {
-            swprintf_s(buf, L"  |  %.0f%% merged", g.merged);
+            swprintf_s(buf, ui::tr(L"  |  %.0f%% merged", L"  |  %.0f%% объединено"), g.merged);
             right += buf;
         }
-        swprintf_s(buf, L"  |  delay %.1f ms, worst %.1f ms", g.delivery.avgUs / 1000.0, g.delivery.maxUs / 1000.0);
+        swprintf_s(buf, ui::tr(L"  |  delay %.1f ms, worst %.1f ms", L"  |  задержка %.1f мс, макс. %.1f мс"),
+            g.delivery.avgUs / 1000.0, g.delivery.maxUs / 1000.0);
         right += buf;
         if (g.keyCost > 0.0) {
-            swprintf_s(buf, L"  |  %.0f us per key", g.keyCost);
+            swprintf_s(buf, ui::tr(L"  |  %.0f us per key", L"  |  %.0f мкс на клавишу"), g.keyCost);
             right += buf;
         }
         if (g.userMods && (playing() || live::active()))
-            right += std::wstring(L"  |  keys wait while you hold ") + (g.userMods & input::Ctrl ? L"Ctrl" : g.userMods & input::Alt ? L"Alt" : L"Win");
+            right += std::wstring(ui::tr(L"  |  keys wait while you hold ", L"  |  ожидание отпускания ")) +
+                (g.userMods & input::Ctrl ? L"Ctrl" : g.userMods & input::Alt ? L"Alt" : L"Win");
         g.status.set(left, right);
 
         wchar_t lat[96];
         if (live::active() && live::messages() != g.liveBase)
-            swprintf_s(lat, L"%.1f us avg, %.0f us worst", g.delivery.avgUs, g.delivery.maxUs);
+            swprintf_s(lat, ui::tr(L"%.1f us avg, %.0f us worst", L"%.1f мкс сред., %.0f мкс макс."), g.delivery.avgUs, g.delivery.maxUs);
         else
-            swprintf_s(lat, live::active() ? L"Waiting for notes" : L"Live input off");
+            wcscpy_s(lat, live::active() ? ui::tr(L"Waiting for notes", L"Ожидание нот") : ui::tr(L"Live input off", L"MIDI-вход выключен"));
         SetWindowTextW(g.latency, lat);
     }
 
@@ -1166,7 +1750,7 @@ namespace {
     }
 
     void apply_key() {
-        g.player.set_key(g.key - g.gameTranspose);
+        g.player.set_key(preview_mode() ? g.key : g.key - g.gameTranspose);
         live::set_key(g.key - g.gameTranspose);
     }
 
@@ -1178,21 +1762,24 @@ namespace {
         return o;
     }
 
-    void open_song(const fs::path& path, bool autoplay, int64_t keep = -1) {
+    void open_song(const fs::path& path, SongAction action = SongAction::Load, int64_t keep = -1) {
         g.cancelLoad = true;
         if (g.loader.joinable())
             g.loader.join();
         g.cancelLoad = false;
         g.loadProgress = 0;
         g.loading = true;
+        g.loadAction = action;
+        g.loadingKeep = keep;
         g.loadingPath = path;
         uint64_t seq = ++g.loadSeq;
         if (keep < 0)
             g.player.pause();
+        update_focusability();
         LoadOptions opt = options();
         HWND wnd = g.wnd;
-        g.loader = std::thread([path, opt, seq, autoplay, keep, wnd] {
-            auto* r = new Loaded{ seq, path, nullptr, {}, 0.0, autoplay, keep };
+        g.loader = std::thread([path, opt, seq, keep, wnd] {
+            auto* r = new Loaded{ seq, path, nullptr, {}, 0.0, keep };
             auto t0 = std::chrono::steady_clock::now();
             try {
                 r->song = load_song(path, opt, &g.loadProgress, &g.cancelLoad);
@@ -1210,31 +1797,54 @@ namespace {
 
     bool in_compact(HWND c) {
         static constexpr int ids[] = { ID_BTN_PREV, ID_BTN_PLAY, ID_BTN_NEXT, ID_BTN_RESTART, ID_BTN_REW, ID_BTN_SKIP,
-            ID_BTN_SPEEDDN, ID_BTN_SPEEDUP, ID_BTN_KEYDN, ID_BTN_KEYUP, ID_BTN_COMPACT };
+            ID_BTN_SPEEDDN, ID_BTN_SPEEDUP, ID_BTN_KEYDN, ID_BTN_KEYUP, ID_BTN_COMPACT, ID_BTN_PREVIEW,
+            ID_BTN_STOP, ID_BTN_LANGUAGE, ID_BTN_LEGIT, ID_BTN_INTRO, ID_BTN_REPEAT_NOTE, ID_BTN_ENDING, ID_BTN_FADE,
+            ID_SEARCH, ID_LB_MIDI, ID_BTN_REFRESH, ID_BTN_LOAD };
         for (int id : ids)
             if (GetDlgItem(g.wnd, id) == c)
                 return true;
         return c == g.lcd.hwnd() || c == g.visual.hwnd() || c == g.seek.hwnd() || c == g.tempoLabel || c == g.speed
-            || c == g.keyLabel || c == g.keyValue;
+            || c == g.keyLabel || c == g.keyValue || c == g.previewVolume.hwnd() || c == g.previewVolumeLabel
+            || c == g.previewVolumeValue;
     }
 
-    void set_compact(bool on) {
-        g.compact = on;
-        for (HWND c = GetWindow(g.wnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
-            ShowWindow(c, !on || in_compact(c) ? SW_SHOWNA : SW_HIDE);
-        SetDlgItemTextW(g.wnd, ID_BTN_COMPACT, on ? L"Full" : L"Compact");
-        RECT wr{}, cr{};
+    SIZE window_size_for_client(int clientWidth, int clientHeight) {
+        RECT r{ 0, 0, S(clientWidth), S(clientHeight) };
+        AdjustWindowRectExForDpi(&r, GetWindowLongW(g.wnd, GWL_STYLE), FALSE,
+            GetWindowLongW(g.wnd, GWL_EXSTYLE), g.dpi);
+        return { r.right - r.left, r.bottom - r.top };
+    }
+
+    int full_window_height() {
+        if (cfg().ui.logCollapsed)
+            return window_size_for_client(0, log_top() + kCollapsedLogHeight + kStatusHeight + kBottomGap).cy;
+        return S(760) - (cfg().ui.pianoCollapsed ? S(kPianoHeight) : 0);
+    }
+
+    void place_window(int w, int h, UINT flags = 0) {
+        RECT wr{};
         GetWindowRect(g.wnd, &wr);
-        GetClientRect(g.wnd, &cr);
-        const int w = on ? S(640) + (wr.right - wr.left) - cr.right : MulDiv(880, g.dpi, 96);
-        const int h = on ? S(172) + (wr.bottom - wr.top) - cr.bottom : MulDiv(760, g.dpi, 96);
         int x = wr.left, y = wr.top;
         MONITORINFO mi{ sizeof(mi) };
         if (GetMonitorInfoW(MonitorFromWindow(g.wnd, MONITOR_DEFAULTTONEAREST), &mi)) {
             x = std::max<int>(mi.rcWork.left, std::min<int>(x, mi.rcWork.right - w));
             y = std::max<int>(mi.rcWork.top, std::min<int>(y, mi.rcWork.bottom - h));
         }
-        SetWindowPos(g.wnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        SetWindowPos(g.wnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | flags);
+    }
+
+    void set_compact(bool on) {
+        g.compact = on;
+        const LONG style = GetWindowLongW(g.wnd, GWL_STYLE);
+        SetWindowLongW(g.wnd, GWL_STYLE, on ? style | WS_THICKFRAME : style & ~WS_THICKFRAME);
+        for (HWND c = GetWindow(g.wnd, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+            ShowWindow(c, !on || in_compact(c) ? SW_SHOWNA : SW_HIDE);
+        SetDlgItemTextW(g.wnd, ID_BTN_COMPACT, compact_label());
+        SetDlgItemTextW(g.wnd, ID_BTN_STOP, stop_label().c_str());
+        const SIZE compact = window_size_for_client(cfg().ui.compactWidth, kCompactHeight);
+        place_window(on ? compact.cx : S(880), on ? compact.cy : full_window_height(), SWP_FRAMECHANGED);
+        if (!g.song)
+            show_song();
         layout();
     }
 
@@ -1254,15 +1864,15 @@ namespace {
         const int64_t pos = g.song ? std::clamp<int64_t>(g.player.position(), 0, g.song->length) : 0;
         const bool ready = g.loopA >= 0 && g.loopB > g.loopA;
         HMENU menu = CreatePopupMenu();
-        AppendMenuW(menu, MF_STRING, 1, L"Off");
-        AppendMenuW(menu, MF_STRING, 2, L"Whole song");
-        AppendMenuW(menu, MF_STRING | (ready ? 0 : MF_GRAYED), 3, L"Section from A to B");
+        AppendMenuW(menu, MF_STRING, 1, ui::tr(L"Off", L"Выкл."));
+        AppendMenuW(menu, MF_STRING, 2, ui::tr(L"Whole song", L"Весь трек"));
+        AppendMenuW(menu, MF_STRING | (ready ? 0 : MF_GRAYED), 3, ui::tr(L"Section from A to B", L"Отрезок от A до B"));
         CheckMenuRadioItem(menu, 1, 3, 1 + static_cast<UINT>(g.loopMode), MF_BYCOMMAND);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        const std::wstring a = L"Set A here (" + fmt_time(pos) + L")", b = L"Set B here (" + fmt_time(pos) + L")";
+        const std::wstring a = ui::tr(L"Set A here (", L"Поставить A (") + fmt_time(pos) + L")", b = ui::tr(L"Set B here (", L"Поставить B (") + fmt_time(pos) + L")";
         AppendMenuW(menu, MF_STRING | (g.song ? 0 : MF_GRAYED), 4, a.c_str());
         AppendMenuW(menu, MF_STRING | (g.song ? 0 : MF_GRAYED), 5, b.c_str());
-        AppendMenuW(menu, MF_STRING | (g.loopA >= 0 || g.loopB >= 0 ? 0 : MF_GRAYED), 6, L"Clear A and B");
+        AppendMenuW(menu, MF_STRING | (g.loopA >= 0 || g.loopB >= 0 ? 0 : MF_GRAYED), 6, ui::tr(L"Clear A and B", L"Сбросить A и B"));
         RECT r{};
         GetWindowRect(GetDlgItem(wnd, ID_BTN_LOOP), &r);
         if (!(GetWindowLongW(wnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE))
@@ -1312,11 +1922,28 @@ namespace {
         apply_loop();
     }
 
+    void start_preview(bool fromBeginning = false) {
+        if (!out::open_preview()) {
+            MessageBoxW(g.wnd, ui::tr(L"Windows could not open Microsoft GS Wavetable Synth.", L"Windows не удалось открыть синтезатор Microsoft GS Wavetable Synth."),
+                ui::tr(L"MIDI++ Preview", L"Прослушивание MIDI++"), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        g.player.pause();
+        if (fromBeginning)
+            g.player.seek(0);
+        g.player.set_output(out::Mode::Preview);
+        apply_key();
+        g.player.play();
+        update_focusability();
+    }
+
     void on_loaded(Loaded* raw) {
         std::unique_ptr<Loaded> r(raw);
         if (r->seq != g.loadSeq)
             return;
         g.loading = false;
+        const SongAction action = g.loadAction;
+        g.loadAction = SongAction::Load;
         if (!r->error.empty() || !r->song) {
             if (!r->error.empty())
                 say("[Load] Error in %s: %s", narrow(r->path.filename().wstring()).c_str(), r->error.c_str());
@@ -1336,9 +1963,12 @@ namespace {
         show_tracks(keep);
         if (was)
             g.player.play();
-        g.freshSong = !keep;
+        if (!keep)
+            g.freshSong = true;
         show_song();
         show_time(true);
+        if (g.song->skipped)
+            say("[Performance] Skipped %s note events.", narrow(thousands(g.song->skipped)).c_str());
         if (keep) {
             say("[LEGIT] Song rebuilt in %.1f ms", r->ms);
             return;
@@ -1353,30 +1983,32 @@ namespace {
                 narrow(thousands(static_cast<uint64_t>(g.song->peakNotesPerSec))).c_str(), g.player.batching());
         if (cfg().playback.autoVolume)
             g.player.recalibrate();
-        if (r->autoplay && !live::active())
+        if (action == SongAction::Preview && !live::active())
+            start_preview();
+        else if (action == SongAction::Play && !live::active())
             start_playing(false);
     }
 
-    void load_selected(bool autoplay = false) {
+    void load_selected() {
         int sel = selected();
         if (sel < 0 || g.items[sel].folder) {
             say("[Load] No MIDI file selected.");
             return;
         }
-        open_song(g.items[sel].path, autoplay);
+        open_song(g.items[sel].path);
     }
 
     bool live_blocks() {
         if (!live::active())
             return false;
-        MessageBoxW(g.wnd, L"Auto controls are disabled while MIDI input is active.", L"Info", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(g.wnd, ui::tr(L"Auto controls are disabled while MIDI input is active.", L"Остановите живой MIDI-вход, чтобы управлять автовоспроизведением."), ui::tr(L"Info", L"Информация"), MB_OK | MB_ICONINFORMATION);
         return true;
     }
 
     bool need_song() {
         if (g.song)
             return true;
-        MessageBoxW(g.wnd, g.loading ? L"The song is still loading." : L"Please load a MIDI file first.", L"MIDI++", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(g.wnd, g.loading ? ui::tr(L"The song is still loading.", L"Трек ещё загружается.") : ui::tr(L"Please load a track first.", L"Сначала загрузите трек."), L"MIDI++", MB_OK | MB_ICONINFORMATION);
         return false;
     }
 
@@ -1393,8 +2025,15 @@ namespace {
     }
 
     void start_playing(bool restart) {
+        const bool fromPreview = preview_mode();
+        if (fromPreview) {
+            g.player.pause();
+            restart = true;
+        }
         aim("Playing");
         begin_output();
+        if (fromPreview)
+            apply_key();
         if ((g.freshSong || restart) && cfg().auto_transpose.ENABLED && cfg().playback.output == midi::OutputMode::Keys) {
             int want = suggest_transpose();
             int diff = want - g.gameTranspose;
@@ -1413,20 +2052,53 @@ namespace {
         update_focusability();
     }
 
+    void play_cue(SongCue kind) {
+        if (!g.song || g.loading || live::active() || (kind == SongCue::Repeat && playing()))
+            return;
+        if (!preview_mode()) {
+            aim("Playing MIDI fragment");
+            begin_output();
+            apply_key();
+        }
+        if (!g.player.play_cue(kind))
+            say("%s", narrow(ui::tr(L"[Cue] No active notes in this fragment.", L"[Фрагмент] Здесь нет нот на активных дорожках.")).c_str());
+        update_focusability();
+        show_time(true);
+    }
+
     void play_pause() {
         if (live_blocks() || !need_song())
             return;
-        if (playing()) {
-            g.player.pause();
+        if (playing() && !preview_mode()) {
+            g.player.pause(true);
             say("[PLAYBACK] Paused");
             update_focusability();
             return;
         }
+        if (g.loading)
+            return;
         start_playing(false);
         say("[PLAYBACK] Playing");
     }
 
+    void toggle_preview() {
+        if (live_blocks() || g.loading)
+            return;
+        if (preview_mode() && (playing() || g.player.cue_playing())) {
+            g.player.pause(true);
+            update_focusability();
+            return;
+        }
+        const int sel = selected();
+        if (sel >= 0 && !g.items[sel].folder && (!g.song || g.song->path != g.items[sel].path)) {
+            open_song(g.items[sel].path, SongAction::Preview);
+        }
+        else if (need_song())
+            start_preview(!preview_mode());
+    }
+
     void emergency_stop() {
+        g.loadAction = SongAction::Load;
         g.player.pause();
         stop_live(true);
         {
@@ -1439,21 +2111,32 @@ namespace {
     }
 
     void step_song(int dir, bool random) {
-        std::vector<int> files;
-        for (int i : g.shown)
-            if (!g.items[i].folder)
-                files.push_back(i);
+        const int selection = selected();
+        const Item* item = selection < 0 ? nullptr : &g.items[selection];
+        fs::path current, folder = kLibrary;
+        if (g.song && (random || !item)) {
+            current = g.song->path;
+            folder = current.parent_path();
+        }
+        else if (item && item->folder) {
+            folder = item->path;
+        }
+        else if (item) {
+            current = item->path;
+            folder = current.parent_path();
+        }
+        auto files = playlist_tracks(folder);
+        std::erase_if(files, [](const Item* candidate) { return !matches_search(candidate->path); });
         if (files.empty())
             return;
-        int cur = selected();
-        int next = files.front();
+        const Item* next = files.front();
         if (random) {
             static std::mt19937 rng(std::random_device{}());
             if (files.size() > 1)
-                do next = files[std::uniform_int_distribution<size_t>(0, files.size() - 1)(rng)]; while (next == cur);
+                do next = files[std::uniform_int_distribution<size_t>(0, files.size() - 1)(rng)]; while (next->path == current);
         }
         else {
-            auto it = std::find(files.begin(), files.end(), cur);
+            auto it = std::find_if(files.begin(), files.end(), [&](const Item* file) { return file->path == current; });
             if (it == files.end())
                 next = dir > 0 ? files.front() : files.back();
             else if (dir > 0)
@@ -1461,8 +2144,10 @@ namespace {
             else
                 next = it == files.begin() ? files.back() : *(it - 1);
         }
-        select_item(next);
-        open_song(g.items[next].path, true);
+        reveal_folder(folder);
+        fill_list(next->path);
+        const bool preview = preview_mode() || g.loadAction == SongAction::Preview;
+        open_song(next->path, preview ? SongAction::Preview : SongAction::Play);
     }
 
     void set_toggle(int id) {
@@ -1502,10 +2187,12 @@ namespace {
             say("[OUTPUT] %s", p.output == midi::OutputMode::MidiConnect ? "Autoplayer sends MidiConnect numpad codes"
                 : p.typedKeys ? "Keys follow the characters of the game window's keyboard layout (for apps that read text)"
                 : "Keys are sent by position like a US keyboard (Roblox)");
-            if (playing())
-                begin_output();
-            else
-                g.player.set_output(p.output);
+            if (!preview_mode()) {
+                if (playing())
+                    begin_output();
+                else
+                    g.player.set_output(p.output);
+            }
             break;
         default:
             return;
@@ -1532,11 +2219,11 @@ namespace {
         auto& p = cfg().playback;
         auto& h = cfg().hotkeys;
         static const struct { midi::SustainMode mode; const wchar_t* text; } modes[] = {
-            { midi::SustainMode::Ignore, L"Off (ignore the pedal)" },
-            { midi::SustainMode::Down, L"Pedal: hold the sustain key while the pedal is down" },
-            { midi::SustainMode::Up, L"Inverted: hold the sustain key while the pedal is up" },
-            { midi::SustainMode::Hold, L"Hold notes: keep the keys down while the pedal is down" },
-            { midi::SustainMode::Always, L"Always: hold the sustain key the whole song" },
+            { midi::SustainMode::Ignore, ui::tr(L"Off (ignore the pedal)", L"Выкл. (игнорировать педаль)") },
+            { midi::SustainMode::Down, ui::tr(L"Pedal: hold the sustain key while the pedal is down", L"Педаль: удерживать клавишу сустейна при нажатии педали") },
+            { midi::SustainMode::Up, ui::tr(L"Inverted: hold the sustain key while the pedal is up", L"Инверсия: удерживать клавишу сустейна, когда педаль отпущена") },
+            { midi::SustainMode::Hold, ui::tr(L"Hold notes: keep the keys down while the pedal is down", L"Держать ноты, пока нажата педаль") },
+            { midi::SustainMode::Always, ui::tr(L"Always: hold the sustain key the whole song", L"Удерживать сустейн весь трек") },
         };
         static const struct { const char* vk; const wchar_t* text; } keys[] = {
             { "VK_SPACE", L"Space" }, { "VK_RETURN", L"Enter" }, { "VK_TAB", L"Tab" }, { "VK_BACK", L"Backspace" },
@@ -1561,8 +2248,8 @@ namespace {
                 CheckMenuRadioItem(menu, 1, 5, 1 + i, MF_BYCOMMAND);
         CheckMenuRadioItem(sub, 100, 104, 100 + static_cast<UINT>(keyAt), MF_BYCOMMAND);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | (p.sostenuto ? MF_CHECKED : 0), 6, L"Sostenuto pedal (CC66) holds the notes that are down");
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), L"Sustain key");
+        AppendMenuW(menu, MF_STRING | (p.sostenuto ? MF_CHECKED : 0), 6, ui::tr(L"Sostenuto pedal (CC66) holds the notes that are down", L"Состенуто (CC66) удерживает уже нажатые ноты"));
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), ui::tr(L"Sustain key", L"Клавиша сустейна"));
         RECT r{};
         GetWindowRect(GetDlgItem(wnd, ID_BTN_SUSTAIN), &r);
         if (!(GetWindowLongW(wnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE))
@@ -1598,21 +2285,26 @@ namespace {
 
     void on_legit_apply() {
         const auto& l = cfg().legit;
-        if (l.ENABLED)
+        if (l.preset == midi::PerformancePreset::Manual)
             say("[LEGIT] On: timing %.0f%%, skip %.0f%%, pauses %.0f%% (%.0f-%.0f ms)", l.TIMING_VARIATION * 100, l.NOTE_SKIP_CHANCE * 100,
                 l.EXTRA_DELAY_CHANCE * 100, l.EXTRA_DELAY_MIN * 1000, l.EXTRA_DELAY_MAX * 1000);
         else
-            say("[LEGIT] Off");
+            say("[Performance] %s", narrow(PerformancePresetLabel(l.preset)).c_str());
         save_config();
         redraw(ID_BTN_LEGIT);
-        if (g.song) {
+        if (g.loading) {
+            open_song(g.loadingPath, g.loadAction, g.loadingKeep);
+        }
+        else if (g.song) {
             int64_t pos = std::max<int64_t>(0, g.player.position());
             double frac = std::clamp(static_cast<double>(pos) / std::max<int64_t>(1, g.song->length), 0.0, 1.0);
-            open_song(g.song->path, false, static_cast<int64_t>(frac * 1e9));
+            open_song(g.song->path, SongAction::Load, static_cast<int64_t>(frac * 1e9));
         }
     }
 
     void target_left() {
+        if (preview_mode() && !live::active())
+            return;
         HWND t = input::target();
         if (!t || !input::guard() || input::target_in_front())
             return;
@@ -1620,7 +2312,7 @@ namespace {
         if (!IsWindow(t)) {
             input::set_target(nullptr);
             say("[Keys] The game window closed.");
-            if (playing())
+            if (playing() || g.player.cue_playing())
                 g.player.pause();
             update_focusability();
             return;
@@ -1631,7 +2323,7 @@ namespace {
             g.awayNoted = true;
             return;
         }
-        if (playing()) {
+        if (playing() || g.player.cue_playing()) {
             g.player.pause();
             say("[PLAYBACK] Paused, %s is not in front. Press %s in the game to go on.", window_title(t).c_str(),
                 input::key_label(cfg().hotkeys.PLAY_PAUSE_KEY).c_str());
@@ -1664,102 +2356,202 @@ namespace {
         }
     }
 
+    void localize_main() {
+        for (const Caption& item : g.captions)
+            SetWindowTextW(item.control, ui::tr(item.english, item.russian));
+
+        const bool playingNow = playing();
+        const bool preview = preview_mode();
+        SetDlgItemTextW(g.wnd, ID_BTN_PLAY, play_label(playingNow && !preview));
+        SetDlgItemTextW(g.wnd, ID_BTN_PREVIEW, preview_label(playingNow && preview));
+        SetDlgItemTextW(g.wnd, ID_BTN_COMPACT, compact_label());
+        SetDlgItemTextW(g.wnd, ID_BTN_LANGUAGE, (std::wstring(ui::languages[ui::language()].label) + L" ▾").c_str());
+        SetDlgItemTextW(g.wnd, ID_BTN_TOGGLE_LOG, section_toggle_label(ID_BTN_TOGGLE_LOG));
+        SetDlgItemTextW(g.wnd, ID_BTN_TOGGLE_PIANO, section_toggle_label(ID_BTN_TOGGLE_PIANO));
+        SetDlgItemTextW(g.wnd, ID_BTN_STOP, stop_label().c_str());
+        SetDlgItemTextW(g.wnd, ID_BTN_OUTPUT, output_label());
+        SetDlgItemTextW(g.wnd, ID_BTN_SUSTAIN, sustain_label());
+        SetDlgItemTextW(g.wnd, ID_BTN_IMPORT_FOLDER, g.importer.joinable()
+            ? ui::tr(L"Importing...", L"Импорт…") : ui::tr(L"Import folder", L"Из папки"));
+        SendMessageW(g.search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(ui::tr(L"Find tracks or folders", L"Поиск треков и папок")));
+        SetWindowTextW(g.seek.hwnd(), ui::tr(L"Playback position", L"Позиция воспроизведения"));
+        SetWindowTextW(g.previewVolume.hwnd(), ui::tr(L"Preview volume", L"Громкость прослушивания"));
+        SetWindowTextW(g.cutoff.hwnd(), ui::tr(L"Sustain cutoff", L"Порог сустейна"));
+        SetWindowTextW(g.opacity.hwnd(), ui::tr(L"Window opacity", L"Прозрачность окна"));
+
+        auto add = [](HWND c, const wchar_t* label) {
+            SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        };
+        const auto& c = cfg();
+        SendMessageW(g.sortCombo, CB_RESETCONTENT, 0, 0);
+        for (const wchar_t* label : { ui::tr(L"Name (A-Z)", L"Имя (А–Я)"), ui::tr(L"Name (Z-A)", L"Имя (Я–А)"),
+            ui::tr(L"Date (Old-New)", L"Сначала старые"), ui::tr(L"Date (New-Old)", L"Сначала новые") })
+            add(g.sortCombo, label);
+        SendMessageW(g.sortCombo, CB_SETCURSEL, c.ui.sortMode, 0);
+
+        SendMessageW(g.batchCombo, CB_RESETCONTENT, 0, 0);
+        for (int i = 0; i < static_cast<int>(std::size(kBatchMs)); ++i) {
+            std::wstring label = ui::tr(L"Key batching: ", L"Группировка: ");
+            if (kBatchMs[i] > 0)
+                label += std::to_wstring(kBatchMs[i]) + ui::tr(L" ms", L" мс");
+            else
+                label += kBatchMs[i] == 0 ? ui::tr(L"off", L"выкл.") : ui::tr(L"auto", L"авто");
+            add(g.batchCombo, label.c_str());
+            if (c.playback.batchMs == kBatchMs[i])
+                SendMessageW(g.batchCombo, CB_SETCURSEL, i, 0);
+        }
+
+        SendMessageW(g.chanCombo, CB_RESETCONTENT, 0, 0);
+        add(g.chanCombo, ui::tr(L"All Channels", L"Все каналы"));
+        for (int ch = 1; ch <= 16; ++ch)
+            add(g.chanCombo, (ui::tr(L"Channel ", L"Канал ") + std::to_wstring(ch)).c_str());
+        SendMessageW(g.chanCombo, CB_SETCURSEL, c.ui.midiChannel + 1, 0);
+        fill_curves();
+        if (g.devices.empty()) {
+            SendMessageW(g.devCombo, CB_RESETCONTENT, 0, 0);
+            add(g.devCombo, ui::tr(L"No MIDI input devices", L"Нет MIDI-устройств"));
+            SendMessageW(g.devCombo, CB_SETCURSEL, 0, 0);
+        }
+        show_song();
+        show_status();
+        layout();
+        RedrawWindow(g.wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        EnumThreadWindows(GetCurrentThreadId(), [](HWND w, LPARAM owner) -> BOOL {
+            if (GetWindow(w, GW_OWNER) == reinterpret_cast<HWND>(owner))
+                SendMessageW(w, ui::kLanguageChanged, 0, 0);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(g.wnd));
+    }
+
+    void language_menu() {
+        HMENU menu = CreatePopupMenu();
+        if (!menu)
+            return;
+        for (size_t i = 0; i < ui::languages.size(); ++i)
+            AppendMenuW(menu, MF_STRING, i + 1, ui::languages[i].name);
+        CheckMenuRadioItem(menu, 1, static_cast<UINT>(ui::languages.size()),
+            static_cast<UINT>(ui::language() + 1), MF_BYCOMMAND);
+        RECT button{};
+        GetWindowRect(GetDlgItem(g.wnd, ID_BTN_LANGUAGE), &button);
+        const int choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN, button.right, button.bottom, 0, g.wnd, nullptr);
+        DestroyMenu(menu);
+        if (choice > 0 && static_cast<size_t>(choice) <= ui::languages.size() &&
+            static_cast<size_t>(choice - 1) != ui::language()) {
+            const auto index = static_cast<size_t>(choice - 1);
+            ui::set_language(index);
+            cfg().ui.language = ui::languages[index].code;
+            localize_main();
+            save_config();
+        }
+    }
+
     void create_controls(HWND wnd) {
         g.wnd = wnd;
-        INITCOMMONCONTROLSEX icex{ sizeof(icex), ICC_STANDARD_CLASSES };
+        INITCOMMONCONTROLSEX icex{ sizeof(icex), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES };
         InitCommonControlsEx(&icex);
         const auto& c = cfg();
+        constexpr DWORD comboStyle = CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP;
 
         g.search = control(L"edit", L"", ES_AUTOHSCROLL | WS_TABSTOP, ID_SEARCH);
-        SendMessageW(g.search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search songs"));
-        g.sortCombo = control(L"combobox", nullptr, CBS_DROPDOWNLIST | WS_VSCROLL, ID_CB_SORT);
-        for (const wchar_t* s : { L"Name (A-Z)", L"Name (Z-A)", L"Date (Old-New)", L"Date (New-Old)" })
-            SendMessageW(g.sortCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
-        SendMessageW(g.sortCombo, CB_SETCURSEL, c.ui.sortMode, 0);
-        button(L"Refresh", ID_BTN_REFRESH);
-        g.list = control(L"listbox", nullptr, LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL | LBS_NOINTEGRALHEIGHT, ID_LB_MIDI);
+        g.sortCombo = control(L"combobox", nullptr, comboStyle, ID_CB_SORT);
+        button(L"Refresh", L"Обновить", ID_BTN_REFRESH);
+        button(L"+ Playlist", L"+ Плейлист", ID_BTN_NEW_PLAYLIST);
+        button(L"", ID_BTN_IMPORT_FOLDER);
+        g.list = control(L"listbox", nullptr,
+            LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL | LBS_NOINTEGRALHEIGHT | WS_TABSTOP, ID_LB_MIDI);
         SetWindowSubclass(g.list, list_proc, 0, 0);
-        button(L"Prev", ID_BTN_PREV);
-        button(L"Next", ID_BTN_NEXT);
-        button(L"Shuffle", ID_CHK_SHUFFLE);
-        button(L"Loop", ID_BTN_LOOP);
-        button(L"Compact", ID_BTN_COMPACT);
+        button(L"Prev", L"Назад", ID_BTN_PREV);
+        button(L"Next", L"Далее", ID_BTN_NEXT);
+        button(L"Shuffle", L"Случайно", ID_CHK_SHUFFLE);
+        button(L"Loop", L"Повтор", ID_BTN_LOOP);
+        button(L"", ID_BTN_COMPACT);
+        button(L"", ID_BTN_PREVIEW);
+        button(L"EN / RU", ID_BTN_LANGUAGE);
+        button(L"Intro", L"Вступление", ID_BTN_INTRO);
+        button(L"Replay note / chord", L"Повтор ноты / аккорда", ID_BTN_REPEAT_NOTE);
+        button(L"Ending", L"Финал", ID_BTN_ENDING);
+        button(L"Fade out", L"Затухание", ID_BTN_FADE);
 
         g.lcd.create(wnd);
-        button(L"Load", ID_BTN_LOAD);
-        button(L"Play", ID_BTN_PLAY);
-        button(L"Restart", ID_BTN_RESTART);
-        button(L"-10s", ID_BTN_REW);
-        button(L"+10s", ID_BTN_SKIP);
-        g.tempoLabel = control(L"static", L"Tempo", SS_RIGHT | SS_CENTERIMAGE);
+        button(L"Load", L"Загрузить", ID_BTN_LOAD);
+        button(L"", ID_BTN_PLAY);
+        button(L"Restart", L"С начала", ID_BTN_RESTART);
+        button(L"-10s", L"−10 с", ID_BTN_REW);
+        button(L"+10s", L"+10 с", ID_BTN_SKIP);
+        g.tempoLabel = control(L"static", L"", SS_RIGHT | SS_CENTERIMAGE);
+        caption(g.tempoLabel, L"Tempo", L"Темп");
         button(L"-", ID_BTN_SPEEDDN);
         g.speed = control(L"static", L"1.00x", SS_CENTER | SS_CENTERIMAGE);
         button(L"+", ID_BTN_SPEEDUP);
-        g.keyLabel = control(L"static", L"Key", SS_RIGHT | SS_CENTERIMAGE);
+        g.keyLabel = control(L"static", L"", SS_RIGHT | SS_CENTERIMAGE);
+        caption(g.keyLabel, L"Key", L"Тон");
         button(L"-", ID_BTN_KEYDN);
         g.keyValue = control(L"static", L"0", SS_CENTER | SS_CENTERIMAGE);
         button(L"+", ID_BTN_KEYUP);
         g.visual.create(wnd);
-        g.seek.create(wnd, ID_SEEK, 0, 10000, 0);
+        g.seek.create(wnd, ID_SEEK, L"Playback position", 0, 10000, 0);
+        g.previewVolumeLabel = control(L"static", L"", SS_LEFT | SS_CENTERIMAGE);
+        caption(g.previewVolumeLabel, L"Preview vol.", L"Громк. аудио");
+        g.previewVolume.create(wnd, ID_SLIDER_PREVIEW_VOLUME, L"Preview volume", 0,
+            midi::UISettings::maxPreviewVolume, c.ui.previewVolume);
+        g.previewVolumeValue = control(L"static", (std::to_wstring(c.ui.previewVolume) + L"%").c_str(), SS_CENTER | SS_CENTERIMAGE);
 
         button(output_label(), ID_BTN_OUTPUT);
-        button(L"88-Key", ID_BTN_88KEY);
-        button(L"OutRange", ID_BTN_TRANSPOSEOUT);
-        button(L"Velocity", ID_BTN_VELOCITY);
-        g.curveCombo = control(L"combobox", nullptr, CBS_DROPDOWNLIST | WS_VSCROLL, ID_CB_VELOCITY_CURVE);
-        button(L"Edit", ID_BTN_VLCURVE);
+        button(L"88-Key", L"88 клав.", ID_BTN_88KEY);
+        button(L"OutRange", L"Октавы", ID_BTN_TRANSPOSEOUT);
+        button(L"Velocity", L"Динамика", ID_BTN_VELOCITY);
+        g.curveCombo = control(L"combobox", nullptr, comboStyle, ID_CB_VELOCITY_CURVE);
+        button(L"Edit", L"Правка", ID_BTN_VLCURVE);
         button(sustain_label(), ID_BTN_SUSTAIN);
-        g.cutoff.create(wnd, ID_SLIDER_SUSTAIN, 0, 127, c.playback.sustainCutoff);
+        g.cutoff.create(wnd, ID_SLIDER_SUSTAIN, L"Sustain cutoff", 0, 127, c.playback.sustainCutoff);
         g.cutoffValue = control(L"static", std::to_wstring(c.playback.sustainCutoff).c_str(), SS_CENTER | SS_CENTERIMAGE);
-        button(L"AutoVol", ID_BTN_VOLADJ);
-        g.batchCombo = control(L"combobox", nullptr, CBS_DROPDOWNLIST | WS_VSCROLL, ID_CB_BATCH);
-        for (const wchar_t* s : { L"Key batching: auto", L"Key batching: off", L"Key batching: 1 ms", L"Key batching: 2 ms",
-            L"Key batching: 4 ms", L"Key batching: 8 ms", L"Key batching: 16 ms" })
-            SendMessageW(g.batchCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s));
-        int batchSel = 0;
-        for (int i = 0; i < 7; ++i)
-            if (kBatchMs[i] == c.playback.batchMs)
-                batchSel = i;
-        SendMessageW(g.batchCombo, CB_SETCURSEL, batchSel, 0);
-        button(L"Legit...", ID_BTN_LEGIT);
-        button(L"Transpose", ID_BTN_TRANSPOSE);
+        button(L"AutoVol", L"Автогромк.", ID_BTN_VOLADJ);
+        g.batchCombo = control(L"combobox", nullptr, comboStyle, ID_CB_BATCH);
+        button(L"Style…", L"Манера…", ID_BTN_LEGIT);
+        button(L"Transpose", L"Тональность", ID_BTN_TRANSPOSE);
 
-        g.devCombo = control(L"combobox", nullptr, CBS_DROPDOWNLIST | WS_VSCROLL, ID_CB_MIDIDEV);
-        g.chanCombo = control(L"combobox", nullptr, CBS_DROPDOWNLIST | WS_VSCROLL, ID_CB_MIDICH);
-        SendMessageW(g.chanCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"All Channels"));
-        for (int ch = 1; ch <= 16; ++ch) {
-            std::wstring s = L"Channel " + std::to_wstring(ch);
-            SendMessageW(g.chanCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(s.c_str()));
-        }
-        SendMessageW(g.chanCombo, CB_SETCURSEL, c.ui.midiChannel + 1, 0);
+        g.devCombo = control(L"combobox", nullptr, comboStyle, ID_CB_MIDIDEV);
+        g.chanCombo = control(L"combobox", nullptr, comboStyle, ID_CB_MIDICH);
         button(L"Midi2Key", ID_BTN_MIDI2QWERTY);
         button(L"MidiConnect", ID_BTN_MIDICONNECT);
-        button(L"Refresh MIDI", ID_BTN_REFRESH_MIDI);
+        button(L"Refresh MIDI", L"Обновить MIDI", ID_BTN_REFRESH_MIDI);
         g.latency = control(L"static", L"Live input off", SS_CENTER | SS_CENTERIMAGE);
 
-        button(L"Game window only", ID_CHK_GAME);
-        button(L"On top", ID_CHK_TOP);
-        button(L"Dark mode", ID_CHK_DARK);
-        g.opacityLabel = control(L"static", L"Opacity", SS_LEFT | SS_CENTERIMAGE);
-        g.opacity.create(wnd, ID_SLIDER_OPACITY, 100, 255, c.ui.opacity);
-        button(L"Open MIDI folder", ID_BTN_FOLDER);
-        button(L"Stop all keys (F4)", ID_BTN_STOP);
+        button(L"Game window only", L"Только окно игры", ID_CHK_GAME);
+        button(L"On top", L"Поверх окон", ID_CHK_TOP);
+        button(L"Dark mode", L"Тёмная тема", ID_CHK_DARK);
+        g.opacityLabel = control(L"static", L"", SS_LEFT | SS_CENTERIMAGE);
+        caption(g.opacityLabel, L"Opacity", L"Прозрачность");
+        g.opacity.create(wnd, ID_SLIDER_OPACITY, L"Window opacity", 100, 255, c.ui.opacity);
+        button(L"Open MIDI folder", L"Открыть папку MIDI", ID_BTN_FOLDER);
+        button(L"", ID_BTN_STOP);
 
         g.tracks.Create(wnd, 0, 0, 100, 100);
         g.tracks.SetOnChange(apply_tracks);
         g.piano.create(wnd);
         g.log = control(L"edit", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, ID_EDIT_LOG);
         SendMessageW(g.log, EM_SETLIMITTEXT, 0, 0);
-        button(L"Clear", ID_BTN_CLEARLOG);
+        button(L"Clear log", L"Очистить журнал", ID_BTN_CLEARLOG);
+        g.logTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX,
+            CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, wnd, nullptr, g.inst, nullptr);
+        if (g.logTip) {
+            TOOLINFOW tool{ sizeof(tool) };
+            tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            tool.hwnd = wnd;
+            tool.uId = reinterpret_cast<UINT_PTR>(GetDlgItem(wnd, ID_BTN_CLEARLOG));
+            tool.lpszText = LPSTR_TEXTCALLBACKW;
+            SendMessageW(g.logTip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+        }
+        button(L"", ID_BTN_TOGGLE_LOG);
+        button(L"", ID_BTN_TOGGLE_PIANO);
         g.status.create(wnd);
 
         apply_fonts();
         apply_theme();
-        fill_curves();
         fill_devices();
         refresh_list();
         refresh_piano_keys();
-        show_song();
+        localize_main();
         show_speed();
         SetWindowPos(wnd, c.ui.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetLayeredWindowAttributes(wnd, 0, static_cast<BYTE>(c.ui.opacity), LWA_ALPHA);
@@ -1770,6 +2562,9 @@ namespace {
     void on_command(HWND wnd, int id, int code) {
         auto& c = cfg();
         switch (id) {
+        case ID_BTN_LANGUAGE:
+            language_menu();
+            break;
         case ID_SEARCH:
             if (code == EN_CHANGE)
                 fill_list();
@@ -1784,18 +2579,22 @@ namespace {
         case ID_BTN_REFRESH:
             refresh_list();
             break;
+        case ID_BTN_NEW_PLAYLIST:
+            new_playlist(kLibrary);
+            break;
+        case ID_BTN_IMPORT_FOLDER:
+            start_import();
+            break;
         case ID_LB_MIDI:
             if (code == LBN_DBLCLK) {
                 int sel = selected();
                 if (sel < 0)
                     break;
                 if (g.items[sel].folder) {
-                    g.dir = g.items[sel].path;
-                    SetWindowTextW(g.search, L"");
-                    refresh_list();
+                    toggle_folder(g.items[sel].path);
                 }
                 else {
-                    open_song(g.items[sel].path, false);
+                    open_song(g.items[sel].path);
                 }
             }
             break;
@@ -1818,16 +2617,45 @@ namespace {
                 show_time(true);
             }
             break;
+        case ID_SLIDER_PREVIEW_VOLUME:
+            if (code == ui::kSliderChange || code == ui::kSliderCommit || code == ui::kSliderCancel) {
+                const int percent = g.previewVolume.value();
+                g.player.set_preview_volume(percent);
+                SetWindowTextW(g.previewVolumeValue, (std::to_wstring(percent) + L"%").c_str());
+                if (code == ui::kSliderCommit) {
+                    c.ui.previewVolume = percent;
+                    save_config();
+                }
+            }
+            break;
         case ID_BTN_LOAD:
             load_selected();
             break;
         case ID_BTN_PLAY:
             play_pause();
             break;
+        case ID_BTN_PREVIEW:
+            toggle_preview();
+            break;
+        case ID_BTN_INTRO:
+            play_cue(SongCue::Intro);
+            break;
+        case ID_BTN_REPEAT_NOTE:
+            play_cue(SongCue::Repeat);
+            break;
+        case ID_BTN_ENDING:
+            play_cue(SongCue::Ending);
+            break;
+        case ID_BTN_FADE:
+            play_cue(SongCue::Fade);
+            break;
         case ID_BTN_RESTART:
-            if (live_blocks() || !need_song())
+            if (live_blocks() || !need_song() || g.loading)
                 break;
-            start_playing(true);
+            if (preview_mode())
+                g.player.restart();
+            else
+                start_playing(true);
             say("[RESTART] Done.");
             break;
         case ID_BTN_SKIP:
@@ -1919,10 +2747,11 @@ namespace {
             {
                 const TransposePlan p = plan_transpose();
                 wchar_t text[320];
-                swprintf_s(text, L"Key: %hs (%.0f%%)\nSuggested transpose: [%d]\nOut of range: %d -> %d\nShift/Ctrl notes: %d -> %d\nSame-key clashes: %d -> %d",
+                swprintf_s(text, ui::tr(L"Key: %hs (%.0f%%)\nSuggested transpose: [%d]\nOut of range: %d -> %d\nShift/Ctrl notes: %d -> %d\nSame-key clashes: %d -> %d",
+                    L"Тональность: %hs (%.0f%%)\nПредлагаемый сдвиг: [%d]\nНоты вне диапазона: %d → %d\nНоты с Shift/Ctrl: %d → %d\nКонфликты клавиш: %d → %d"),
                     p.key.c_str(), p.keyConfidence * 100.0, p.semitones, p.unshifted.outOfRange, p.outOfRange,
                     p.unshifted.needsModifier, p.needsModifier, p.unshifted.sameKeyCollisions, p.sameKeyCollisions);
-                MessageBoxW(wnd, text, L"Transpose Suggestion", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(wnd, text, ui::tr(L"Transpose Suggestion", L"Рекомендация по транспонированию"), MB_OK | MB_ICONINFORMATION);
             }
             break;
         case ID_CB_MIDIDEV:
@@ -1988,7 +2817,9 @@ namespace {
             break;
         case ID_BTN_FOLDER: {
             std::error_code ec;
-            fs::path folder = fs::absolute(g.dir, ec);
+            const int sel = selected();
+            const fs::path relative = sel < 0 ? kLibrary : g.items[sel].folder ? g.items[sel].path : g.items[sel].path.parent_path();
+            const fs::path folder = fs::absolute(relative, ec);
             ShellExecuteW(wnd, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
         }
@@ -1998,6 +2829,15 @@ namespace {
         case ID_BTN_CLEARLOG:
             SetWindowTextW(g.log, L"");
             break;
+        case ID_BTN_TOGGLE_LOG:
+        case ID_BTN_TOGGLE_PIANO: {
+            bool& collapsed = id == ID_BTN_TOGGLE_LOG ? c.ui.logCollapsed : c.ui.pianoCollapsed;
+            collapsed = !collapsed;
+            SetDlgItemTextW(wnd, id, section_toggle_label(id));
+            place_window(S(880), full_window_height());
+            save_config();
+            break;
+        }
         default:
             break;
         }
@@ -2023,6 +2863,40 @@ namespace {
         case WM_SIZE:
             layout();
             return 0;
+        case WM_GETMINMAXINFO:
+            if (g.compact) {
+                auto* limits = reinterpret_cast<MINMAXINFO*>(lp);
+                const SIZE min = window_size_for_client(midi::UISettings::minCompactWidth, kCompactHeight);
+                const SIZE max = window_size_for_client(midi::UISettings::maxCompactWidth, kCompactHeight);
+                limits->ptMinTrackSize = { min.cx, min.cy };
+                limits->ptMaxTrackSize = { max.cx, min.cy };
+                return 0;
+            }
+            break;
+        case WM_NCHITTEST:
+            if (g.compact) {
+                const LRESULT hit = DefWindowProcW(wnd, msg, wp, lp);
+                switch (hit) {
+                case HTTOPLEFT: case HTBOTTOMLEFT: return HTLEFT;
+                case HTTOPRIGHT: case HTBOTTOMRIGHT: return HTRIGHT;
+                case HTTOP: case HTBOTTOM: return HTBORDER;
+                default: return hit;
+                }
+            }
+            break;
+        case WM_EXITSIZEMOVE:
+            if (g.compact) {
+                RECT client{};
+                GetClientRect(wnd, &client);
+                auto& width = cfg().ui.compactWidth;
+                const int current = std::clamp(MulDiv(client.right, 96, g.dpi),
+                    midi::UISettings::minCompactWidth, midi::UISettings::maxCompactWidth);
+                if (width != current) {
+                    width = current;
+                    save_config();
+                }
+            }
+            break;
         case WM_DPICHANGED: {
             g.dpi = HIWORD(wp);
             apply_fonts();
@@ -2077,7 +2951,15 @@ namespace {
                     fill = ui::pal().solo;
                 else if (id == ID_BTN_SUSTAIN && cfg().playback.sustain == midi::SustainMode::Up)
                     fill = ui::pal().solo;
-                ui::draw_button(dis, is_on(id), g.dpi, fill);
+                ui::ButtonIcon icon = ui::ButtonIcon::None;
+                if (id == ID_BTN_TOGGLE_LOG || id == ID_BTN_TOGGLE_PIANO) {
+                    const bool collapsed = id == ID_BTN_TOGGLE_LOG ? cfg().ui.logCollapsed : cfg().ui.pianoCollapsed;
+                    icon = collapsed ? ui::ButtonIcon::ChevronDown : ui::ButtonIcon::ChevronUp;
+                }
+                else if (id == ID_BTN_CLEARLOG) {
+                    icon = ui::ButtonIcon::Brush;
+                }
+                ui::draw_button(dis, is_on(id), g.dpi, fill, icon, g.tabFocus);
                 return TRUE;
             }
             break;
@@ -2092,7 +2974,8 @@ namespace {
                 return reinterpret_cast<LRESULT>(g.brLog);
             }
             SetBkColor(hdc, p.panel);
-            SetTextColor(hdc, ctl == g.tempoLabel || ctl == g.keyLabel || ctl == g.latency || ctl == g.opacityLabel ? p.subtext : p.text);
+            SetTextColor(hdc, ctl == g.tempoLabel || ctl == g.keyLabel || ctl == g.latency || ctl == g.opacityLabel ||
+                ctl == g.previewVolumeLabel ? p.subtext : p.text);
             return reinterpret_cast<LRESULT>(g.brPanel);
         }
         case WM_CTLCOLOREDIT:
@@ -2105,6 +2988,16 @@ namespace {
         case WM_COMMAND:
             on_command(wnd, LOWORD(wp), HIWORD(wp));
             return 0;
+        case WM_NOTIFY: {
+            const auto* header = reinterpret_cast<const NMHDR*>(lp);
+            if (header->hwndFrom == g.logTip && header->code == TTN_GETDISPINFOW) {
+                auto* tip = reinterpret_cast<NMTTDISPINFOW*>(lp);
+                GetWindowTextW(GetDlgItem(wnd, ID_BTN_CLEARLOG), tip->szText, static_cast<int>(std::size(tip->szText)));
+                tip->lpszText = tip->szText;
+                return 0;
+            }
+            break;
+        }
         case WM_TIMER:
             if (wp == IDT_FRAME) {
                 auto now = std::chrono::steady_clock::now();
@@ -2122,9 +3015,10 @@ namespace {
                     g.tracks.Animate(t.live.get(), t.count, dt);
                 }
                 show_time();
-                if (playing() || live::active())
+                const bool playingToGame = (playing() || g.player.cue_playing()) && !preview_mode();
+                if (playingToGame || live::active())
                     input::refresh();
-                if (playing() && input::target() && input::guard() && !input::target_in_front()) {
+                if (playingToGame && input::target() && input::guard() && !input::target_in_front()) {
                     if (++g.away > 6)
                         target_left();
                 }
@@ -2138,8 +3032,8 @@ namespace {
                     int pct = g.loadProgress.load();
                     if (pct != lastPct) {
                         lastPct = pct;
-                        std::wstring t = L"Loading " + g.loadingPath.filename().wstring() + L"... " + std::to_wstring(pct) + L"%";
-                        g.lcd.set_text(t, L"Reading the file");
+                        std::wstring t = ui::tr(L"Loading ", L"Загрузка ") + g.loadingPath.filename().wstring() + L"... " + std::to_wstring(pct) + L"%";
+                        g.lcd.set_text(t, ui::tr(L"Reading the file", L"Чтение файла"));
                     }
                 }
             }
@@ -2165,12 +3059,17 @@ namespace {
         case WM_APP_LOADED:
             on_loaded(reinterpret_cast<Loaded*>(lp));
             return 0;
+        case WM_APP_IMPORTED:
+            finish_import();
+            return 0;
         case WM_APP_PLAYER:
-            if (wp == Player::Ended) {
+            if (wp == Player::CueEnded)
+                update_focusability();
+            else if (wp == Player::Ended && !playing() && !g.player.cue_playing() && static_cast<out::Mode>(lp) == g.player.output()) {
                 say("[PLAYBACK] Finished.");
                 show_time(true);
                 update_focusability();
-                if (g.shuffle && !live::active())
+                if (g.shuffle && !preview_mode() && !live::active() && !g.loading)
                     step_song(1, true);
             }
             return 0;
@@ -2190,10 +3089,14 @@ namespace {
             KillTimer(wnd, IDT_FRAME);
             KillTimer(wnd, IDT_STATS);
             g.cancelLoad = true;
+            g.cancelImport = true;
             if (g.loader.joinable())
                 g.loader.join();
+            if (g.importer.joinable())
+                g.importer.join();
             stop_live(true);
             g.player.shutdown();
+            out::close_preview();
             if (g.connectBegun)
                 out::sink(out::Mode::MidiConnect).end();
             input::shutdown();
@@ -2258,6 +3161,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     std::vector<std::string> warnings = cfg().loadFromFile("config.json");
     if (fresh || !fs::exists(L"config.json", ec))
         save_config();
+    ui::set_language(ui::language_index(cfg().ui.language));
     ui::set_dark(cfg().ui.darkMode < 0 ? system_dark() : cfg().ui.darkMode == 1);
     ShowSplashScreen(inst);
     opt_out_of_throttling();
@@ -2286,13 +3190,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(880, sysDpi, 96), MulDiv(760, sysDpi, 96), nullptr, nullptr, inst, nullptr);
     if (!wnd) {
         CloseSplashScreen();
-        MessageBoxW(nullptr, L"Failed to create main window!", L"Error", MB_ICONERROR);
+        MessageBoxW(nullptr, ui::tr(L"Failed to create main window!", L"Не удалось открыть главное окно."), ui::tr(L"Error", L"Ошибка"), MB_ICONERROR);
         return 1;
     }
 
     g_player = &g.player;
     g.player.set_output(cfg().playback.output);
     g.player.set_batching(cfg().playback.batchMs);
+    g.player.set_preview_volume(cfg().ui.previewVolume);
     g.player.start(wnd, WM_APP_PLAYER);
     g.hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, on_foreground, 0, 0, WINEVENT_OUTOFCONTEXT);
     g.hotkeys = std::thread(hotkey_loop);
@@ -2306,6 +3211,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     if (cfg().ui.compact)
         set_compact(true);
+    else if (cfg().ui.logCollapsed || cfg().ui.pianoCollapsed)
+        place_window(S(880), full_window_height());
     layout();
     auto elapsed = std::chrono::steady_clock::now() - started;
     if (elapsed < std::chrono::milliseconds(900))
@@ -2316,6 +3223,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.hwnd == wnd || IsChild(wnd, msg.hwnd)) {
+            if (msg.message == WM_LBUTTONDOWN || msg.message == WM_NCLBUTTONDOWN) {
+                g.tabFocus = false;
+                if (HWND focused = GetFocus(); IsChild(wnd, focused))
+                    InvalidateRect(focused, nullptr, FALSE);
+                SendMessageW(wnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
+            }
+            else if (msg.message == WM_KEYDOWN && msg.wParam == VK_TAB) {
+                g.tabFocus = true;
+                SendMessageW(wnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS), 0);
+                if (IsDialogMessageW(wnd, &msg))
+                    continue;
+            }
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

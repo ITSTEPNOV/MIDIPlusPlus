@@ -1,9 +1,11 @@
 #include "Widgets.hpp"
+#include "resource.h"
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <gdiplus.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <map>
 #include <tuple>
@@ -15,6 +17,51 @@
 namespace ui {
 namespace {
 
+    std::atomic<size_t> g_language{ 0 };
+
+    using Translations = std::array<std::wstring, languages.size() - 2>;
+
+    auto read_translations() {
+        std::map<std::wstring, Translations, std::less<>> table;
+        HMODULE module = GetModuleHandleW(nullptr);
+        HRSRC resource = FindResourceW(module, MAKEINTRESOURCEW(IDR_TRANSLATIONS), RT_RCDATA);
+        const auto* bytes = resource ? static_cast<const char*>(LockResource(LoadResource(module, resource))) : nullptr;
+        if (!bytes)
+            return table;
+        const int size = static_cast<int>(SizeofResource(module, resource));
+        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, size, nullptr, 0);
+        std::wstring catalog(count, L'\0');
+        if (!count || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, size, catalog.data(), count))
+            return table;
+        size_t first = 0;
+        while (first < catalog.size()) {
+            const size_t newline = catalog.find(L'\n', first);
+            auto row = std::wstring_view(catalog).substr(first, newline - first);
+            first = newline == std::wstring::npos ? catalog.size() : newline + 1;
+            if (row.ends_with(L'\r'))
+                row.remove_suffix(1);
+            if (row.empty() || row.starts_with(L'#'))
+                continue;
+            auto field = [&]() {
+                const size_t tab = row.find(L'\t');
+                std::wstring value(row.substr(0, tab));
+                row.remove_prefix(tab == std::wstring_view::npos ? row.size() : tab + 1);
+                for (size_t at = 0; (at = value.find(L'\\', at)) != std::wstring::npos && at + 1 < value.size(); ++at) {
+                    if (value[at + 1] == L'n')
+                        value.replace(at, 2, 1, L'\n');
+                    else if (value[at + 1] == L's')
+                        value.replace(at, 2, 1, L' ');
+                }
+                return value;
+            };
+            auto key = field();
+            Translations values;
+            for (auto& value : values)
+                value = field();
+            table.emplace(std::move(key), std::move(values));
+        }
+        return table;
+    }
     const Palette kLight = {
         RGB(240, 240, 243), RGB(255, 255, 255), RGB(218, 218, 224), RGB(232, 232, 238), RGB(246, 246, 249),
         RGB(25, 25, 30), RGB(105, 105, 115), RGB(255, 255, 255), RGB(25, 25, 30),
@@ -199,32 +246,89 @@ HFONT font(int dpi, int dip, int weight, const wchar_t* face) {
     return f;
 }
 
-void draw_button(const DRAWITEMSTRUCT* dis, bool on, int dpi, COLORREF override) {
+static void draw_clear_log_icon(HDC hdc, const RECT& rc, int dpi, COLORREF tint) {
+    Gdiplus::Graphics graphics(hdc);
+    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    graphics.TranslateTransform((rc.left + rc.right) * 0.5f, (rc.top + rc.bottom) * 0.5f);
+    const float magnification = dpi / 96.0f;
+    graphics.ScaleTransform(magnification, magnification);
+    graphics.RotateTransform(38.0f);
+
+    const Gdiplus::Color color(255, GetRValue(tint), GetGValue(tint), GetBValue(tint));
+    Gdiplus::SolidBrush ink(color);
+    Gdiplus::Pen outline(color, 1.2f);
+    outline.SetLineJoin(Gdiplus::LineJoinRound);
+    graphics.FillEllipse(&ink, -1.25f, -7.8f, 2.5f, 2.5f);
+    graphics.FillRectangle(&ink, -1.25f, -6.55f, 2.5f, 4.6f);
+
+    Gdiplus::GraphicsPath head;
+    head.AddLine(-4.1f, -2.1f, 4.1f, -2.1f);
+    head.AddBezier(4.1f, -2.1f, 4.1f, 0.8f, 5.0f, 3.1f, 4.8f, 6.4f);
+    head.AddLine(4.8f, 6.4f, -4.8f, 6.4f);
+    head.AddBezier(-4.8f, 6.4f, -5.0f, 3.1f, -4.1f, 0.8f, -4.1f, -2.1f);
+    head.CloseFigure();
+    graphics.DrawPath(&outline, &head);
+    graphics.DrawLine(&outline, -4.2f, 0.6f, 4.2f, 0.6f);
+    graphics.DrawLine(&outline, -1.6f, 4.2f, -1.6f, 6.35f);
+    graphics.DrawLine(&outline, 1.6f, 4.2f, 1.6f, 6.35f);
+}
+
+void draw_button(const DRAWITEMSTRUCT* dis, bool on, int dpi, COLORREF override, ButtonIcon icon, bool showKeyboardFocus) {
     const Palette& p = pal();
+    const bool hasIcon = icon != ButtonIcon::None;
     COLORREF fill = override != CLR_INVALID ? override : on ? p.on : p.button;
     COLORREF edge = on && override == CLR_INVALID ? p.onBorder : p.buttonBorder;
     COLORREF text = on && override == CLR_INVALID ? p.onText : p.text;
-    if (dis->itemState & ODS_SELECTED)
+    if (dis->itemState & ODS_DISABLED) {
+        fill = p.panel;
+        text = p.subtext;
+    }
+    else if (dis->itemState & ODS_SELECTED)
         fill = p.buttonDown;
     else if ((dis->itemState & ODS_HOTLIGHT) && !on && override == CLR_INVALID)
         fill = p.buttonHot;
+    else if (hasIcon)
+        fill = p.panel;
     HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
     SetDCBrushColor(hdc, fill);
     FillRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    SetDCBrushColor(hdc, edge);
-    FrameRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    wchar_t buf[128] = {};
-    GetWindowTextW(dis->hwndItem, buf, 128);
-    SetTextColor(hdc, text);
-    SetBkMode(hdc, TRANSPARENT);
-    HGDIOBJ old = SelectObject(hdc, font(dpi, 12, on ? FW_SEMIBOLD : FW_NORMAL));
-    DrawTextW(hdc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    if (dis->itemState & ODS_FOCUS) {
-        InflateRect(&rc, -3, -3);
-        DrawFocusRect(hdc, &rc);
+    if (!hasIcon) {
+        SetDCBrushColor(hdc, edge);
+        FrameRect(hdc, &rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     }
-    SelectObject(hdc, old);
+    if (icon == ButtonIcon::Brush) {
+        draw_clear_log_icon(hdc, rc, dpi, text);
+    }
+    else if (hasIcon) {
+        const LONG x = (rc.left + rc.right) / 2;
+        const LONG y = (rc.top + rc.bottom) / 2;
+        const HGDIOBJ old = SelectObject(hdc, GetStockObject(DC_PEN));
+        const COLORREF pen = SetDCPenColor(hdc, text);
+        const LONG w = scale(4, dpi);
+        const LONG h = scale(2, dpi) * (icon == ButtonIcon::ChevronDown ? 1 : -1);
+        const POINT shape[] = { { x - w, y - h }, { x, y + h }, { x + w, y - h } };
+        Polyline(hdc, shape, static_cast<int>(std::size(shape)));
+        SetDCPenColor(hdc, pen);
+        SelectObject(hdc, old);
+    }
+    else {
+        wchar_t buf[128] = {};
+        GetWindowTextW(dis->hwndItem, buf, 128);
+        SetTextColor(hdc, text);
+        SetBkMode(hdc, TRANSPARENT);
+        const HGDIOBJ old = SelectObject(hdc, font(dpi, 12, on ? FW_SEMIBOLD : FW_NORMAL));
+        DrawTextW(hdc, buf, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(hdc, old);
+    }
+    if (showKeyboardFocus && (dis->itemState & ODS_FOCUS) && !(dis->itemState & ODS_NOFOCUSRECT) &&
+        !(SendMessageW(dis->hwndItem, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+        const LONG x = (rc.left + rc.right) / 2;
+        const LONG w = scale(6, dpi);
+        const RECT mark{ x - w, rc.bottom - scale(3, dpi), x + w, rc.bottom - scale(2, dpi) };
+        SetDCBrushColor(hdc, text);
+        FillRect(hdc, &mark, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    }
 }
 
 void theme_window(HWND hwnd) {
@@ -239,13 +343,29 @@ void theme_control(HWND hwnd, const wchar_t* darkClass) {
     InvalidateRect(hwnd, nullptr, TRUE);
 }
 
-HWND Slider::create(HWND parent, int id, int lo, int hi, int value) {
+void set_language(size_t index) { g_language.store(index < languages.size() ? index : 0, std::memory_order_relaxed); }
+size_t language() { return g_language.load(std::memory_order_relaxed); }
+bool russian() { return language() == 1; }
+const wchar_t* tr(const wchar_t* english, const wchar_t* russianText) {
+    const size_t index = language();
+    if (index == 1)
+        return russianText;
+    if (index >= 2) {
+        static const auto table = read_translations();
+        const auto entry = table.find(english);
+        if (entry != table.end() && !entry->second[index - 2].empty())
+            return entry->second[index - 2].c_str();
+    }
+    return english;
+}
+
+HWND Slider::create(HWND parent, int id, const wchar_t* name, int lo, int hi, int value) {
     id_ = id;
     lo_ = lo;
     hi_ = std::max(lo + 1, hi);
     value_ = std::clamp(value, lo_, hi_);
     register_class(L"MIDI++Slider", proc);
-    hwnd_ = CreateWindowExW(0, L"MIDI++Slider", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, parent,
+    hwnd_ = CreateWindowExW(0, L"MIDI++Slider", name, WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10, parent,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), this);
     return hwnd_;
 }
@@ -318,8 +438,35 @@ LRESULT CALLBACK Slider::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
-        buffered(hwnd, [s](HDC hdc, const RECT& rc) { s->paint(hdc, rc); });
+        buffered(hwnd, [s, hwnd](HDC hdc, const RECT& rc) {
+            s->paint(hdc, rc);
+            if (GetFocus() == hwnd) {
+                RECT focus = rc;
+                InflateRect(&focus, -1, -1);
+                DrawFocusRect(hdc, &focus);
+            }
+        });
         return 0;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_KEYDOWN: {
+        const int step = std::max(1, (s->hi_ - s->lo_) / 64);
+        int value = s->value_;
+        switch (wp) {
+        case VK_LEFT:
+        case VK_DOWN: value -= step; break;
+        case VK_RIGHT:
+        case VK_UP: value += step; break;
+        case VK_HOME: value = s->lo_; break;
+        case VK_END: value = s->hi_; break;
+        default: return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        s->set(value);
+        s->notify(kSliderCommit);
+        return 0;
+    }
     case WM_LBUTTONDOWN:
         SetCapture(hwnd);
         s->drag_ = true;
@@ -357,6 +504,7 @@ LRESULT CALLBACK Slider::proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (s->drag_) {
             s->drag_ = false;
             InvalidateRect(hwnd, nullptr, FALSE);
+            s->notify(kSliderCancel);
         }
         return 0;
     default:
@@ -595,7 +743,8 @@ void Display::paint(HDC hdc, const RECT& rc) {
     mmss(total, 16, total_);
     swprintf_s(bpm, L"%3d", std::clamp(bpm_, 0, 999));
     const struct { const wchar_t* text; const wchar_t* label; } groups[] = {
-        { song, L"SONG" }, { pos, L"TIME" }, { total, L"TOTAL" }, { bpm, L"BPM" },
+        { song, tr(L"SONG", L"ТРЕК") }, { pos, tr(L"TIME", L"ВРЕМЯ") },
+        { total, tr(L"TOTAL", L"ВСЕГО") }, { bpm, L"BPM" },
     };
     const float h = static_cast<float>(scale(18, dpi_));
     const float top = static_cast<float>(scale(40, dpi_));

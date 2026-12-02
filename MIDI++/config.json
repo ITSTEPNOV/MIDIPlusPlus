@@ -170,11 +170,14 @@
         }
     },
     "LEGIT_MODE_SETTINGS": {
+        "BEGINNER_MISTAKES": false,
         "ENABLED": false,
         "EXTRA_DELAY_CHANCE": 0.05,
         "EXTRA_DELAY_MAX": 0.2,
         "EXTRA_DELAY_MIN": 0.05,
         "NOTE_SKIP_CHANCE": 0.02,
+        "PRESET": "original",
+        "STAGGER_CHORDS": true,
         "TIMING_VARIATION": 0.1
     },
     "MIDI_SETTINGS": {
@@ -199,10 +202,15 @@
     "STACKED_NOTE_HANDLING_MODE": "LIFO",
     "UI_SETTINGS": {
         "alwaysOnTop": false,
+        "compactWidth": 880,
         "darkMode": -1,
+        "language": "en",
+        "logCollapsed": false,
         "midiChannel": -1,
         "midiDevice": "",
         "opacity": 255,
+        "pianoCollapsed": false,
+        "previewVolume": 100,
         "sortMode": 0
     },
     "VOLUME_SETTINGS": {

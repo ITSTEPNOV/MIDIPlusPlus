@@ -55,6 +55,18 @@ IDI_ICON1               ICON                    "icon1.ico"
 IDI_APP_ICON            ICON    "icon1.ico"           // Large icon
 IDI_APP_ICON_SMALL      ICON    "icon1.ico"     // Small icon
 IDR_LOGO                RCDATA                  "logo.png"
+IDR_TRANSLATIONS        RCDATA                  "translations.tsv"
+
+IDD_NEW_PLAYLIST DIALOGEX 0, 0, 215, 64
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "New playlist"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Playlist name", IDC_PLAYLIST_LABEL, 8, 7, 190, 10
+    EDITTEXT IDC_PLAYLIST_NAME, 8, 19, 199, 14, ES_AUTOHSCROLL
+    DEFPUSHBUTTON "Create", IDOK, 101, 43, 50, 14
+    PUSHBUTTON "Cancel", IDCANCEL, 157, 43, 50, 14
+END
 
 /////////////////////////////////////////////////////////////////////////////
 //

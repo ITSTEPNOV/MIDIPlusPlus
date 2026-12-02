@@ -26,7 +26,7 @@ namespace midi {
 
     enum class NoteHandlingMode { FIFO, LIFO, NoHandling };
     enum class SustainMode { Ignore, Down, Up, Hold, Always };
-    enum class OutputMode { Keys, MidiConnect };
+    enum class OutputMode { Keys, MidiConnect, Preview };
 
     struct VolumeSettings {
         int MIN_VOLUME = 10;
@@ -42,8 +42,17 @@ namespace midi {
         std::string TRANSPOSE_DOWN_KEY = "VK_DOWN";
     };
 
+    enum class PerformancePreset { Original, Beginner, Intermediate, Maestro, Superman, Manual };
+
+    inline constexpr std::array<const char*, 6> performancePresetIds{
+        "original", "beginner", "intermediate", "maestro", "superman", "manual"
+    };
+
     struct LegitModeSettings {
-        bool ENABLED = false;
+        PerformancePreset preset = PerformancePreset::Original;
+        bool beginnerMistakes = false;
+        bool staggerChords = true;
+        bool enabled() const { return preset != PerformancePreset::Original; }
         double TIMING_VARIATION = 0.1;
         double NOTE_SKIP_CHANCE = 0.02;
         double EXTRA_DELAY_CHANCE = 0.05;
@@ -100,6 +109,14 @@ namespace midi {
         int midiChannel = -1;
         int darkMode = -1;
         bool compact = false;
+        static constexpr int minCompactWidth = 800;
+        static constexpr int maxCompactWidth = 4096;
+        int compactWidth = 880;
+        bool logCollapsed = false;
+        bool pianoCollapsed = false;
+        std::string language = "en";
+        static constexpr int maxPreviewVolume = 125;
+        int previewVolume = 100;
     };
 
     class Config {

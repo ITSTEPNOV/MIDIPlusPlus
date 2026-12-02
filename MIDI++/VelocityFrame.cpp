@@ -153,11 +153,12 @@ void VelocityCurveEditor::DrawGrid(Gdiplus::Graphics& graphics, const RECT& rect
 
     graphics.TranslateTransform(static_cast<Gdiplus::REAL>(S(16)), gridTop + gridHeight / 2);
     graphics.RotateTransform(-90);
-    graphics.DrawString(L"Velocity", -1, &labelFont, Gdiplus::PointF(0, static_cast<Gdiplus::REAL>(-S(8))), &centerFormat, &labelTextBrush);
+    graphics.DrawString(ui::tr(L"Velocity", L"Динамика"), -1, &labelFont,
+        Gdiplus::PointF(0, static_cast<Gdiplus::REAL>(-S(8))), &centerFormat, &labelTextBrush);
     graphics.ResetTransform();
 
     // X-axis label
-    graphics.DrawString(L"Step", -1, &labelFont,
+    graphics.DrawString(ui::tr(L"Step", L"Шаг"), -1, &labelFont,
         Gdiplus::RectF(gridLeft, gridBottom + S(21), gridWidth, static_cast<Gdiplus::REAL>(S(18))),
         &centerFormat, &labelTextBrush);
 }
@@ -249,11 +250,11 @@ const wchar_t* VelocityCurveEditor::GetDynamicText(int velocity) {
 }
 
 const wchar_t* VelocityCurveEditor::GetPlayingFeelText(float ratio) {
-    if (ratio < 0.5f) return L"Very Soft Touch";
-    if (ratio < 0.8f) return L"Light Touch";
-    if (ratio < 1.2f) return L"Natural";
-    if (ratio < 1.5f) return L"Heavy Touch";
-    return L"Very Heavy Touch";
+    if (ratio < 0.5f) return ui::tr(L"Very Soft Touch", L"Очень мягко");
+    if (ratio < 0.8f) return ui::tr(L"Light Touch", L"Мягко");
+    if (ratio < 1.2f) return ui::tr(L"Natural", L"Естественно");
+    if (ratio < 1.5f) return ui::tr(L"Heavy Touch", L"Сильно");
+    return ui::tr(L"Very Heavy Touch", L"Очень сильно");
 }
 
 char VelocityCurveEditor::GetKeyForPoint(int point) {
@@ -268,7 +269,7 @@ void VelocityCurveEditor::DrawInfoPanel(HDC hdc) {
     RECT label = { S(MARGIN), S(TOP_MARGIN), S(MARGIN + NAME_LABEL_WIDTH), S(TOP_MARGIN + TOP_CONTROL_HEIGHT) };
     SetTextColor(hdc, p.text);
     HGDIOBJ old = SelectObject(hdc, ui::font(dpi, INFO_FONT_SIZE, FW_NORMAL));
-    DrawTextW(hdc, L"Curve name", -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(hdc, ui::tr(L"Curve name", L"Имя кривой"), -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     wchar_t info[512];
     const bool hovered = hoveredPoint >= 0 && hoveredPoint < POINT_COUNT;
@@ -277,14 +278,16 @@ void VelocityCurveEditor::DrawInfoPanel(HDC hdc) {
         const int outputVel = points[hoveredPoint];
         const float velocityRatio = outputVel / static_cast<float>(inputVel ? inputVel : 1);
         swprintf_s(info, _countof(info),
-            L"Step %d  |  In: %d -> Out: %d  |  Ratio: %.2fx  |  %s (%s)  |  Key: Alt+%c", // replace someday... never
+            ui::tr(L"Step %d  |  In: %d -> Out: %d  |  Ratio: %.2fx  |  %s (%s)  |  Key: Alt+%c",
+                L"Шаг %d  |  Вход: %d → Выход: %d  |  Коэф.: %.2fx  |  %s (%s)  |  Клавиша: Alt+%c"),
             hoveredPoint + 1, inputVel, outputVel, velocityRatio,
             GetDynamicText(outputVel), GetPlayingFeelText(velocityRatio),
             GetKeyForPoint(hoveredPoint));
     }
     else {
         swprintf_s(info, _countof(info), L"%s", statusText.empty()
-            ? L"Drag the points or draw across the grid. Hold Alt while dragging to bend the neighbors too."
+            ? ui::tr(L"Drag the points or draw across the grid. Hold Alt while dragging to bend the neighbors too.",
+                L"Перетаскивайте точки или рисуйте на сетке. Удерживайте Alt, чтобы менять и соседние точки.")
             : statusText.c_str());
     }
     RECT strip = { S(MARGIN), S(INFO_TOP), rc.right - S(MARGIN), S(INFO_TOP) + S(22) };
@@ -486,7 +489,8 @@ void VelocityCurveEditor::SaveCurve() {
     name.erase(name.find_last_not_of(" \t") + 1);
 
     if (name.empty()) {
-        MessageBoxW(hwndEditor, L"Please enter a name for the curve.", L"Error", MB_OK | MB_ICONWARNING);
+        MessageBoxW(hwndEditor, ui::tr(L"Please enter a name for the curve.", L"Введите имя кривой."),
+            ui::tr(L"Error", L"Ошибка"), MB_OK | MB_ICONWARNING);
         return;
     }
 
@@ -500,8 +504,8 @@ void VelocityCurveEditor::SaveCurve() {
 
     int index = 0;
     if (it != curves.end()) {
-        int ret = MessageBoxW(hwndEditor, L"A curve with this name already exists. Overwrite?",
-            L"Confirm Overwrite", MB_YESNO | MB_ICONQUESTION);
+        int ret = MessageBoxW(hwndEditor, ui::tr(L"A curve with this name already exists. Overwrite?", L"Кривая с таким именем уже есть. Заменить её?"),
+            ui::tr(L"Confirm Overwrite", L"Замена кривой"), MB_YESNO | MB_ICONQUESTION);
         if (ret != IDYES)
             return;
         *it = curve;
@@ -513,7 +517,8 @@ void VelocityCurveEditor::SaveCurve() {
     }
 
     currentPreset = name;
-    statusText = L"Saved \"" + widen(name) + L"\" and switched playback to it.";
+    statusText = ui::tr(L"Saved \"", L"Кривая «") + widen(name) +
+        ui::tr(L"\" and switched playback to it.", L"» сохранена и применяется при воспроизведении.");
     if (onSaved)
         onSaved(5 + index);
     InvalidateCurveArea();
@@ -576,7 +581,7 @@ bool VelocityCurveEditor::Create(HWND parent, int curveIndex, std::function<void
     hwndEditor = CreateWindowExW(
         ex,
         WINDOW_CLASS_NAME,
-        L"Velocity Curve Editor",
+        ui::tr(L"Velocity Curve Editor", L"Редактор кривой динамики"),
         style,
         xPos, yPos, width, height,
         parent, nullptr, GetModuleHandle(nullptr), this
@@ -612,21 +617,31 @@ void VelocityCurveEditor::CreateControls() {
     SendMessageW(hwndCurveName, EM_SETLIMITTEXT, 60, 0);
 
     hwndGridlines = CreateWindowW(
-        L"BUTTON", L"Grid",
+        L"BUTTON", L"",
         WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         0, 0, 0, 0,
         hwndEditor, reinterpret_cast<HMENU>(ID_VCURVE_GRIDLINES), GetModuleHandle(nullptr), nullptr
     );
 
     // Create main control buttons, centered horizontally.
-    CreateButton(L"Save", ID_VCURVE_SAVE);
-    CreateButton(L"Reset", ID_VCURVE_RESET);
-    CreateButton(L"Linear", ID_VCURVE_LINEAR);
-    CreateButton(L"Log", ID_VCURVE_LOG);
-    CreateButton(L"Exp", ID_VCURVE_EXP);
-    CreateButton(L"S-Curve", ID_VCURVE_SCURVE);
-    CreateButton(L"Smooth", ID_VCURVE_SMOOTH);
+    for (int id : { ID_VCURVE_SAVE, ID_VCURVE_RESET, ID_VCURVE_LINEAR, ID_VCURVE_LOG,
+        ID_VCURVE_EXP, ID_VCURVE_SCURVE, ID_VCURVE_SMOOTH })
+        CreateButton(L"", id);
+    Localize();
     LayoutControls();
+}
+
+void VelocityCurveEditor::Localize() {
+    SetWindowTextW(hwndEditor, ui::tr(L"Velocity Curve Editor", L"Редактор кривой динамики"));
+    SetWindowTextW(hwndGridlines, ui::tr(L"Grid", L"Сетка"));
+    SetDlgItemTextW(hwndEditor, ID_VCURVE_SAVE, ui::tr(L"Save", L"Сохранить"));
+    SetDlgItemTextW(hwndEditor, ID_VCURVE_RESET, ui::tr(L"Reset", L"Сброс"));
+    SetDlgItemTextW(hwndEditor, ID_VCURVE_LINEAR, ui::tr(L"Linear", L"Линейная"));
+    SetDlgItemTextW(hwndEditor, ID_VCURVE_LOG, ui::tr(L"Log", L"Лог."));
+    SetDlgItemTextW(hwndEditor, ID_VCURVE_EXP, ui::tr(L"Exp", L"Эксп."));
+    SetDlgItemTextW(hwndEditor, ID_VCURVE_SCURVE, ui::tr(L"S-Curve", L"S-кривая"));
+    SetDlgItemTextW(hwndEditor, ID_VCURVE_SMOOTH, ui::tr(L"Smooth", L"Сгладить"));
+    InvalidateRect(hwndEditor, nullptr, FALSE);
 }
 
 void VelocityCurveEditor::CreateButton(const wchar_t* text, int id) {
@@ -738,6 +753,9 @@ LRESULT CALLBACK VelocityCurveEditor::EditorWndProc(HWND hwnd, UINT msg, WPARAM 
         SetTextColor(reinterpret_cast<HDC>(wParam), ui::pal().fieldText);
         SetBkColor(reinterpret_cast<HDC>(wParam), ui::pal().field);
         return reinterpret_cast<LRESULT>(editor->fieldBrush);
+    case ui::kLanguageChanged:
+        editor->Localize();
+        return 0;
     case WM_THEMECHANGED:
         editor->Restyle();
         return 0;

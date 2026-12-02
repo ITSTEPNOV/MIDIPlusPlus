@@ -378,7 +378,8 @@ void TrackControl::DrawHeaders(HDC hdc) {
     SetTextColor(hdc, c.label);
     HFONT hOldFont = (HFONT)SelectObject(hdc, m_hBoldFont);
 
-    const wchar_t* headers[] = { L"M", L"S", L"#", L"LEVEL", L"TRACK", L"CH", L"INSTRUMENT", L"NOTES", L"KEYS" };
+    const wchar_t* headers[] = { L"M", L"S", L"#", ui::tr(L"LEVEL", L"УРОВЕНЬ"), ui::tr(L"TRACK", L"ДОРОЖКА"),
+        ui::tr(L"CH", L"КАН"), ui::tr(L"INSTRUMENT", L"ИНСТРУМЕНТ"), ui::tr(L"NOTES", L"НОТЫ"), ui::tr(L"KEYS", L"КЛАВИШИ") };
     UINT alignments[] = { DT_CENTER, DT_CENTER, DT_RIGHT, DT_LEFT, DT_LEFT, DT_CENTER, DT_LEFT, DT_RIGHT, DT_LEFT };
 
     for (int i = 0; i < 9; ++i) {
@@ -487,7 +488,8 @@ void TrackControl::DrawTrack(HDC hdc, int index, int yPos) {
     textRect.left = placeholder ? GetColumnPosition(Column::Mute) : GetColumnPosition(Column::TrackName);
     textRect.right = GetColumnPosition(Column::TrackName) + GetColumnWidth(Column::TrackName);
     SetTextColor(hdc, nameColor);
-    DrawTextW(hdc, Wide(track.trackName).c_str(), -1, &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    const std::wstring name = placeholder ? ui::tr(L"No tracks loaded", L"Нет дорожек") : Wide(track.trackName);
+    DrawTextW(hdc, name.c_str(), -1, &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     SetTextColor(hdc, c.dim);
     if (track.channel >= 0) {
@@ -499,9 +501,13 @@ void TrackControl::DrawTrack(HDC hdc, int index, int yPos) {
 
     textRect.left = GetColumnPosition(Column::Program);
     textRect.right = textRect.left + GetColumnWidth(Column::Program);
-    std::string program = track.isDrums ? "Drums: " + track.instrumentName : track.instrumentName;
+    std::wstring program = Wide(track.instrumentName);
+    if (placeholder)
+        program = ui::tr(L"Load a MIDI file", L"Загрузите MIDI");
+    else if (track.isDrums)
+        program = ui::tr(L"Drums: ", L"Ударные: ") + program;
     SetTextColor(hdc, c.dim);
-    DrawTextW(hdc, Wide(program).c_str(), -1, &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    DrawTextW(hdc, program.c_str(), -1, &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     if (!placeholder && track.noteCount >= 0) {
         swprintf_s(buffer, L"%d", track.noteCount);

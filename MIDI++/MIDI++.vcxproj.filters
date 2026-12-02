@@ -48,6 +48,7 @@
     <ClInclude Include="json.hpp"><Filter>Header Files\Engine</Filter></ClInclude>
     <ClInclude Include="KSMidi.h"><Filter>Header Files\Engine</Filter></ClInclude>
     <ClInclude Include="LegitWindow.hpp"><Filter>Header Files\UI</Filter></ClInclude>
+    <ClInclude Include="Languages.hpp"><Filter>Header Files\UI</Filter></ClInclude>
     <ClInclude Include="LiveMidi.hpp"><Filter>Header Files\Engine</Filter></ClInclude>
     <ClInclude Include="Output.hpp"><Filter>Header Files\Engine</Filter></ClInclude>
     <ClInclude Include="Player.hpp"><Filter>Header Files\Engine</Filter></ClInclude>
@@ -68,5 +69,6 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="config.json" />
+    <None Include="translations.tsv"><Filter>Resource Files</Filter></None>
   </ItemGroup>
 </Project>

@@ -61,6 +61,8 @@ int64_t Player::pos_at(const State& s, int64_t qpc) const {
 }
 
 int Player::effective_batch(const State& s) {
+    if (s.mode == out::Mode::Preview)
+        return 0;
     if (s.batchMs >= 0)
         return s.batchMs;
     return s.song && s.song->peakNotesPerSec >= 2000.0 ? 4 : 0;
@@ -78,6 +80,8 @@ void Player::load(std::shared_ptr<const Song> song, int64_t at) {
     st_.live = std::move(live);
     st_.liveCount = count;
     st_.song = std::move(song);
+    st_.cue.reset();
+    st_.softPause = false;
     st_.pos = at;
     st_.qpc = now();
     st_.playing = false;
@@ -97,6 +101,8 @@ void Player::play() {
     std::lock_guard l(mu_);
     if (!st_.song || st_.playing)
         return;
+    st_.cue.reset();
+    st_.softPause = false;
     if (st_.pos >= st_.song->length)
         st_.pos = 0;
     if (st_.pos <= 0) {
@@ -109,10 +115,49 @@ void Player::play() {
     bump();
 }
 
-void Player::pause() {
+bool Player::play_cue(SongCue kind) {
+    std::shared_ptr<const Song> source;
+    int64_t at;
+    {
+        std::lock_guard l(mu_);
+        if (!st_.song || (kind == SongCue::Repeat && st_.playing))
+            return false;
+        source = st_.song;
+        at = pos_at(st_, now());
+    }
+    std::vector<bool> enabled(source->tracks.size());
+    for (size_t i = 0; i < enabled.size(); ++i)
+        enabled[i] = enabled_[i].load(std::memory_order_relaxed) != 0;
+    auto cue = make_song_cue(*source, kind, at, enabled);
+    if (!cue)
+        return false;
     std::lock_guard l(mu_);
-    if (!st_.playing)
+    if (st_.song != source || (kind == SongCue::Repeat && st_.playing))
+        return false;
+    const int64_t q = now();
+    st_.pos = pos_at(st_, q);
+    st_.playing = false;
+    st_.cue = std::move(cue);
+    st_.softPause = false;
+    st_.cuePos = -kLead;
+    st_.qpc = q;
+    st_.reseek = true;
+    bump();
+    return true;
+}
+
+bool Player::cue_playing() const {
+    std::lock_guard l(mu_);
+    return st_.cue != nullptr;
+}
+
+void Player::pause(bool letNotesRelease) {
+    std::lock_guard l(mu_);
+    if (!st_.playing && !st_.cue && (letNotesRelease || !st_.softPause))
         return;
+    st_.softPause = letNotesRelease && st_.playing;
+    st_.release |= !st_.softPause;
+    st_.cue.reset();
     st_.pos = pos_at(st_, now());
     st_.playing = false;
     bump();
@@ -127,6 +172,8 @@ void Player::seek(int64_t ns) {
     std::lock_guard l(mu_);
     if (!st_.song)
         return;
+    st_.cue.reset();
+    st_.softPause = false;
     st_.pos = std::clamp<int64_t>(ns, 0, st_.song->length);
     st_.qpc = now();
     st_.reseek = true;
@@ -137,6 +184,8 @@ void Player::skip(int64_t deltaNs) {
     std::lock_guard l(mu_);
     if (!st_.song)
         return;
+    st_.cue.reset();
+    st_.softPause = false;
     int64_t q = now();
     st_.pos = std::clamp<int64_t>(pos_at(st_, q) + deltaNs, 0, st_.song->length);
     st_.qpc = q;
@@ -148,6 +197,8 @@ void Player::restart() {
     std::lock_guard l(mu_);
     if (!st_.song)
         return;
+    st_.cue.reset();
+    st_.softPause = false;
     st_.pos = -kLead;
     st_.qpc = now();
     st_.playing = true;
@@ -165,6 +216,8 @@ void Player::recalibrate() {
 void Player::set_speed(double speed) {
     std::lock_guard l(mu_);
     int64_t q = now();
+    if (st_.cue)
+        st_.cuePos += static_cast<int64_t>(static_cast<double>(q - st_.qpc) * st_.speed * 1e9 / static_cast<double>(freq_));
     st_.pos = pos_at(st_, q);
     st_.qpc = q;
     st_.speed = std::clamp(speed, 0.1, 4.0);
@@ -190,6 +243,8 @@ void Player::set_output(out::Mode mode) {
     std::lock_guard l(mu_);
     if (st_.mode == mode)
         return;
+    st_.cue.reset();
+    st_.softPause = false;
     st_.mode = mode;
     bump();
 }
@@ -197,6 +252,15 @@ void Player::set_output(out::Mode mode) {
 out::Mode Player::output() const {
     std::lock_guard l(mu_);
     return st_.mode;
+}
+
+void Player::set_preview_volume(int percent) {
+    std::lock_guard l(mu_);
+    percent = std::clamp(percent, 0, midi::UISettings::maxPreviewVolume);
+    if (st_.previewVolume == percent)
+        return;
+    st_.previewVolume = percent;
+    bump();
 }
 
 void Player::set_batching(int ms) {
@@ -398,8 +462,8 @@ void Player::run() {
         st_.reseek = true;
         gen_.fetch_add(1);
     };
-    auto silence = [&]() {
-        {
+    auto silence = [&](bool reset = true) {
+        if (reset) {
             input::Batch b;
             out::sink(mode).reset(b);
         }
@@ -412,6 +476,51 @@ void Player::run() {
             live[i].mask[1].store(0, std::memory_order_relaxed);
         }
     };
+    auto lift_keys = [&]() {
+        std::vector<int> notes;
+        notes.reserve(counts.size());
+        for (int k = 0; k < static_cast<int>(counts.size()); ++k)
+            if (counts[k])
+                notes.push_back(k);
+        auto interrupted = [&]() {
+            return quit_.load(std::memory_order_relaxed) || gen_.load(std::memory_order_relaxed) != seen;
+        };
+        out::Sink& sk = out::sink(mode);
+        if (pedalOut[0] || pedalOut[1]) {
+            input::Batch b;
+            if (interrupted())
+                return false;
+            if (pedalOut[0])
+                sk.pedal(b, 0);
+            if (pedalOut[1])
+                sk.sostenuto(b, 0);
+            sk.commit(b);
+        }
+        const int64_t start = now();
+        const int64_t spanMs = std::min<int64_t>(125, 15 * static_cast<int64_t>(notes.size()) + 4);
+        for (size_t i = 0; i < notes.size(); ++i) {
+            const double progress = notes.size() == 1 ? 0.0 : static_cast<double>(i) / (notes.size() - 1);
+            const auto delay = static_cast<int64_t>(freq_ * spanMs / 1000 * progress * (0.75 + 0.25 * progress));
+            if (!wait_until(start + delay, seen))
+                return false;
+            const int k = notes[i];
+            {
+                input::Batch b;
+                if (interrupted())
+                    return false;
+                for (uint32_t count = counts[k]; count; --count)
+                    sk.off(b, 0, k);
+                sk.commit(b);
+            }
+            counts[k] = 0;
+            const uint64_t bit = 1ull << (k & 63);
+            bits[k >> 6] &= ~bit;
+            publish();
+            for (size_t track = 0; track < liveCount; ++track)
+                live[track].mask[k >> 6].fetch_and(~bit, std::memory_order_relaxed);
+        }
+        return true;
+    };
 
     while (!quit_.load(std::memory_order_acquire)) {
         uint64_t g = gen_.load(std::memory_order_acquire);
@@ -419,6 +528,7 @@ void Player::run() {
             State c;
             {
                 std::lock_guard l(mu_);
+                g = gen_.load(std::memory_order_acquire);
                 c = st_;
                 st_.reseek = false;
                 st_.release = false;
@@ -426,11 +536,24 @@ void Player::run() {
                     st_.restart = false;
                 st_.transpose = 0;
             }
+            if (c.cue) {
+                c.song = c.cue;
+                c.pos = c.cuePos;
+                c.playing = true;
+                c.restart = false;
+                c.transpose = 0;
+                c.loop = 0;
+                c.batchMs = 0;
+            }
             seen = g;
             const bool fresh = c.song != song;
             const bool hush = fresh || c.mode != mode || c.release || c.reseek || c.key != s.key || (s.playing && !c.playing);
-            if (hush)
-                silence();
+            if (hush) {
+                const bool softPause = c.softPause && s.playing && !c.playing && !fresh &&
+                    c.mode == mode && c.key == s.key && !c.release && !c.reseek;
+                const bool released = softPause && lift_keys();
+                silence(!released || mode != out::Mode::Preview);
+            }
             mode = c.mode;
             if (fresh) {
                 song = c.song;
@@ -443,13 +566,15 @@ void Player::run() {
                 }
                 idx = 0;
             }
+            if (mode == out::Mode::Preview && (hush || c.previewVolume != s.previewVolume))
+                out::set_preview_volume(c.previewVolume);
             s = c;
             gap = effective_batch(s) * freq_ / 1000;
             if (c.restart && c.playing && song) {
                 input::Batch b;
                 out::sink(mode).restart(b);
             }
-            if (c.transpose && song) {
+            if (c.transpose && song && mode != out::Mode::Preview) {
                 const auto& at = midi::Config::getInstance().auto_transpose;
                 input::Stroke key = input::stroke_for_vk(input::parse_vk(c.transpose > 0 ? at.TRANSPOSE_UP_KEY : at.TRANSPOSE_DOWN_KEY));
                 for (int i = 0, n = std::abs(c.transpose); i < n && key; ++i) {
@@ -489,14 +614,18 @@ void Player::run() {
             {
                 std::lock_guard l(mu_);
                 if (gen_.load() == seen) {
-                    st_.pos = song->length;
-                    st_.playing = false;
+                    if (s.cue)
+                        st_.cue.reset();
+                    else {
+                        st_.pos = song->length;
+                        st_.playing = false;
+                    }
                     gen_.fetch_add(1);
                     ended = true;
                 }
             }
             if (ended && notify_)
-                PostMessageW(notify_, message_, Ended, 0);
+                PostMessageW(notify_, message_, s.cue ? CueEnded : Ended, static_cast<LPARAM>(mode));
             continue;
         }
 
@@ -546,6 +675,9 @@ void Player::run() {
                     if (!h && static_cast<size_t>(tr) < liveCount)
                         live[static_cast<size_t>(tr)].mask[k >> 6].fetch_and(~(1ull << (k & 63)), std::memory_order_relaxed);
                 }
+                else if (kind == Song::Expression) {
+                    sk.expression(b, Song::vel(e));
+                }
                 else if (static_cast<size_t>(tr) < pedals[0].size()) {
                     const int w = note == 66;
                     const int m = set_pedal(w, tr, static_cast<uint8_t>(Song::vel(e)));
@@ -564,7 +696,8 @@ void Player::run() {
         lastBatch = q;
         publish();
         notes_.fetch_add(played, std::memory_order_relaxed);
-        while (!input::wait_room(10) && gen_.load(std::memory_order_relaxed) == seen && !quit_.load(std::memory_order_relaxed)) {
+        while (mode != out::Mode::Preview && !input::wait_room(10) &&
+            gen_.load(std::memory_order_relaxed) == seen && !quit_.load(std::memory_order_relaxed)) {
         }
     }
 

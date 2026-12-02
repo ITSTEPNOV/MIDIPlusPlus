@@ -6,14 +6,18 @@
 #define IDI_APP_ICON                    103 // Large icon identifier
 #define IDI_APP_ICON_SMALL              104 // Small icon identifier
 #define IDR_LOGO                        105
+#define IDD_NEW_PLAYLIST                106
+#define IDR_TRANSLATIONS                108
+#define IDC_PLAYLIST_NAME               1001
+#define IDC_PLAYLIST_LABEL              1002
 
 // Next default values for new objects
 // 
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
-#define _APS_NEXT_RESOURCE_VALUE        106
+#define _APS_NEXT_RESOURCE_VALUE        109
 #define _APS_NEXT_COMMAND_VALUE         40001
-#define _APS_NEXT_CONTROL_VALUE         1001
+#define _APS_NEXT_CONTROL_VALUE         1003
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif

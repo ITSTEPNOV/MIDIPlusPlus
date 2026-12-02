@@ -9,7 +9,7 @@
 
 class Player {
 public:
-    enum Event : WPARAM { Ended = 1 };
+    enum Event : WPARAM { Ended = 1, CueEnded };
 
     struct Tracks {
         std::shared_ptr<out::Activity[]> live;
@@ -27,7 +27,9 @@ public:
     void load(std::shared_ptr<const Song> song, int64_t at = 0);
     std::shared_ptr<const Song> song() const;
     void play();
-    void pause();
+    bool play_cue(SongCue kind);
+    bool cue_playing() const;
+    void pause(bool letNotesRelease = false);
     bool playing() const;
     void seek(int64_t ns);
     void skip(int64_t deltaNs);
@@ -39,6 +41,7 @@ public:
     void set_track_enabled(size_t track, bool on);
     void set_output(out::Mode mode);
     out::Mode output() const;
+    void set_preview_volume(int percent);
     void set_batching(int ms);
     int batching() const;
     void set_loop(int mode, int64_t a, int64_t b);
@@ -63,16 +66,20 @@ public:
 private:
     struct State {
         std::shared_ptr<const Song> song;
+        std::shared_ptr<const Song> cue;
         int64_t pos = 0;
+        int64_t cuePos = 0;
         int64_t qpc = 0;
         double speed = 1.0;
         bool playing = false;
         bool reseek = true;
         bool release = false;
+        bool softPause = false;
         bool restart = false;
         int transpose = 0;
         int key = 0;
         int batchMs = -1;
+        int previewVolume = 100;
         int loop = 0;
         int64_t loopA = 0;
         int64_t loopB = 0;

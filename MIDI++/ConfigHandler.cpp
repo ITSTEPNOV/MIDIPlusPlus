@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "Languages.hpp"
 #include "Input.hpp"
 #include <windows.h>
 #include <algorithm>
@@ -242,7 +243,19 @@ namespace midi {
         {
             const json& s = section("LEGIT_MODE_SETTINGS");
             const std::string w = "LEGIT_MODE_SETTINGS.";
-            pick(s, "ENABLED", legit.ENABLED, warn, w);
+            bool wasEnabled = false;
+            pick(s, "ENABLED", wasEnabled, warn, w);
+            std::string preset = wasEnabled ? "manual" : "original";
+            pick(s, "PRESET", preset, warn, w);
+            const auto choice = std::find(performancePresetIds.begin(), performancePresetIds.end(), preset);
+            if (choice != performancePresetIds.end())
+                legit.preset = static_cast<PerformancePreset>(choice - performancePresetIds.begin());
+            else {
+                legit.preset = wasEnabled ? PerformancePreset::Manual : PerformancePreset::Original;
+                warn.push_back(w + "PRESET is unknown, using the previous playback mode.");
+            }
+            pick(s, "BEGINNER_MISTAKES", legit.beginnerMistakes, warn, w);
+            pick(s, "STAGGER_CHORDS", legit.staggerChords, warn, w);
             pick(s, "TIMING_VARIATION", legit.TIMING_VARIATION, warn, w);
             pick(s, "NOTE_SKIP_CHANCE", legit.NOTE_SKIP_CHANCE, warn, w);
             pick(s, "EXTRA_DELAY_CHANCE", legit.EXTRA_DELAY_CHANCE, warn, w);
@@ -355,10 +368,21 @@ namespace midi {
             pick(s, "midiChannel", ui.midiChannel, warn, w);
             pick(s, "darkMode", ui.darkMode, warn, w);
             pick(s, "compact", ui.compact, warn, w);
+            pick(s, "compactWidth", ui.compactWidth, warn, w);
+            pick(s, "logCollapsed", ui.logCollapsed, warn, w);
+            pick(s, "pianoCollapsed", ui.pianoCollapsed, warn, w);
+            pick(s, "language", ui.language, warn, w);
+            pick(s, "previewVolume", ui.previewVolume, warn, w);
+            if (::ui::language_index(ui.language) == ::ui::languages.size()) {
+                warn.push_back("Unknown UI language, using English.");
+                ui.language = "en";
+            }
             clamp_to(ui.opacity, 100, 255, "opacity", warn, w);
             clamp_to(ui.sortMode, 0, 3, "sortMode", warn, w);
             clamp_to(ui.midiChannel, -1, 15, "midiChannel", warn, w);
             clamp_to(ui.darkMode, -1, 1, "darkMode", warn, w);
+            clamp_to(ui.compactWidth, UISettings::minCompactWidth, UISettings::maxCompactWidth, "compactWidth", warn, w);
+            clamp_to(ui.previewVolume, 0, UISettings::maxPreviewVolume, "previewVolume", warn, w);
         }
 
         if (auto it = j.find("PLAYLIST_FILES"); it != j.end() && it->is_array())
@@ -415,7 +439,10 @@ namespace midi {
             {"TRANSPOSE_DOWN_KEY", auto_transpose.TRANSPOSE_DOWN_KEY}
         };
         j["LEGIT_MODE_SETTINGS"] = {
-            {"ENABLED", legit.ENABLED},
+            {"ENABLED", legit.enabled()},
+            {"PRESET", performancePresetIds[static_cast<size_t>(legit.preset)]},
+            {"BEGINNER_MISTAKES", legit.beginnerMistakes},
+            {"STAGGER_CHORDS", legit.staggerChords},
             {"TIMING_VARIATION", legit.TIMING_VARIATION},
             {"NOTE_SKIP_CHANCE", legit.NOTE_SKIP_CHANCE},
             {"EXTRA_DELAY_CHANCE", legit.EXTRA_DELAY_CHANCE},
@@ -460,7 +487,12 @@ namespace midi {
             {"midiDevice", ui.midiDevice},
             {"midiChannel", ui.midiChannel},
             {"darkMode", ui.darkMode},
-            {"compact", ui.compact}
+            {"compact", ui.compact},
+            {"compactWidth", ui.compactWidth},
+            {"logCollapsed", ui.logCollapsed},
+            {"pianoCollapsed", ui.pianoCollapsed},
+            {"language", ui.language},
+            {"previewVolume", ui.previewVolume}
         };
         j["PLAYLIST_FILES"] = playlistFiles;
         j["KEY_MAPPINGS"] = key_mappings;

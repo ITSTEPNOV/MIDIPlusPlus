@@ -1,4 +1,5 @@
 #include "Output.hpp"
+#include <mmsystem.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -427,16 +428,92 @@ private:
     std::atomic<uint64_t> dropped_{ 0 };
 };
 
+class PianoPreview final : public Sink {
+public:
+    bool open() {
+        if (device_)
+            return true;
+        for (UINT id = 0, count = midiOutGetNumDevs(); id < count; ++id) {
+            MIDIOUTCAPSW caps{};
+            if (midiOutGetDevCapsW(id, &caps, sizeof(caps)) != MMSYSERR_NOERROR ||
+                lstrcmpiW(caps.szPname, L"Microsoft GS Wavetable Synth") != 0)
+                continue;
+            HMIDIOUT device = nullptr;
+            if (midiOutOpen(&device, id, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR) {
+                device_ = device;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void close() {
+        if (device_) {
+            midiOutClose(device_);
+            device_ = nullptr;
+        }
+    }
+
+    void set_volume(int percent) {
+        if (device_)
+            send(0xB0, 7, MulDiv(percent, 127, midi::UISettings::maxPreviewVolume));
+    }
+
+    void on(input::Batch&, int, int note, int velocity, uint32_t) override {
+        if (held_[note]++)
+            send(0x80, note, 0);
+        send(0x90, note, velocity);
+    }
+
+    void off(input::Batch&, int, int note) override {
+        if (held_[note] && --held_[note] == 0)
+            send(0x80, note, 0);
+    }
+
+    void pedal(input::Batch&, int value, bool) override { send(0xB0, 64, value); }
+    void sostenuto(input::Batch&, int value, bool) override { send(0xB0, 66, value); }
+    void expression(input::Batch&, int value) override { send(0xB0, 11, value); }
+    void resume(input::Batch& b, int sustain, int sost) override {
+        pedal(b, sustain, false);
+        sostenuto(b, sost, false);
+    }
+
+    void reset(input::Batch&) override {
+        if (device_) {
+            send(0xB0, 120, 0);
+            send(0xB0, 121, 0);
+            send(0xB0, 11, 127);
+            midiOutReset(device_);
+        }
+        held_.fill(0);
+    }
+
+private:
+    void send(DWORD status, int data1, int data2) {
+        midiOutShortMsg(device_, status | (static_cast<DWORD>(data1) << 8) | (static_cast<DWORD>(data2) << 16));
+    }
+
+    HMIDIOUT device_ = nullptr;
+    std::array<uint32_t, 128> held_{};
+};
+
 Keys g_keys;
 MidiConnect g_connect;
+PianoPreview g_preview;
 
 }
 
 Sink& sink(Mode m) {
+    if (m == Mode::Preview)
+        return g_preview;
     if (m == Mode::MidiConnect)
         return g_connect;
     return g_keys;
 }
+
+bool open_preview() { return g_preview.open(); }
+void close_preview() { g_preview.close(); }
+void set_preview_volume(int percent) { g_preview.set_volume(percent); }
 
 void reload(bool reset) {
     input::Batch b(true);
