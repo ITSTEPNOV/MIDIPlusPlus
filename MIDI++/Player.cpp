@@ -87,8 +87,10 @@ void Player::load(std::shared_ptr<const Song> song, int64_t at) {
     st_.playing = false;
     st_.reseek = true;
     st_.transpose = 0;
-    for (auto& e : enabled_)
-        e.store(1, std::memory_order_relaxed);
+    for (size_t i = 0; i < enabled_.size(); ++i) {
+        const bool enabled = i >= count || !st_.song->tracks[i].drums;
+        enabled_[i].store(enabled ? 1 : 0, std::memory_order_relaxed);
+    }
     bump();
 }
 

@@ -5,12 +5,14 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <numbers>
 #include <queue>
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 
 namespace {
@@ -79,13 +81,52 @@ namespace {
         return data;
     }
 
-    struct Stat {
-        std::array<uint32_t, 128> hist{};
-        std::array<uint64_t, 16> chans{};
-        uint64_t total = 0, offs = 0, sumPitch = 0, velN = 0;
-        double velSum = 0.0, velSq = 0.0;
-        int minPitch = 127, maxPitch = 0;
-        uint32_t firstTick = UINT32_MAX, lastTick = 0;
+    constexpr int kDrumChannel = 9;
+    constexpr size_t kMaxTracks = 1u << 16;
+
+    struct ProgramTrack {
+        int program;
+        uint32_t index;
+    };
+
+    struct ChannelTrack {
+        std::vector<ProgramTrack> programs;
+    };
+
+    struct TrackChannels {
+        std::array<ChannelTrack, 16> routes{};
+        std::string instrumentName;
+        bool usedOriginalIndex = false;
+
+        uint32_t route(Song& song, uint32_t original, int channel, int program,
+            std::vector<const ChannelTrack*>& channelByTrack) {
+            auto& source = routes[channel];
+            auto& programs = source.programs;
+            if (!programs.empty()) {
+                if (program < 0)
+                    return programs.front().index;
+                for (ProgramTrack& entry : programs) {
+                    if (entry.program < 0 || entry.program == program) {
+                        entry.program = program;
+                        return entry.index;
+                    }
+                }
+            }
+            uint32_t index = original;
+            if (usedOriginalIndex) {
+                if (song.tracks.size() == kMaxTracks)
+                    throw std::runtime_error("Invalid MIDI file: too many instrument tracks");
+                index = static_cast<uint32_t>(song.tracks.size());
+                song.tracks.emplace_back();
+                channelByTrack.push_back(&source);
+            }
+            else {
+                usedOriginalIndex = true;
+                channelByTrack[index] = &source;
+            }
+            programs.push_back({ program, index });
+            return index;
+        }
     };
 
     struct Cursor {
@@ -97,6 +138,8 @@ namespace {
         uint8_t status = 0;
         uint8_t d1 = 0;
         uint8_t d2 = 0;
+        uint8_t port = 0;
+        std::array<uint8_t, 16> programs{};
     };
 
     struct Meta {
@@ -104,7 +147,7 @@ namespace {
         int tsNum = 4, tsDen = 4;
     };
 
-    bool next(Cursor& c, SongTrack& info, Stat& st, Meta& meta) {
+    bool next(Cursor& c, SongTrack& info, TrackChannels& channels, Meta& meta) {
         while (c.p < c.e) {
             uint32_t delta;
             if (!vlq(c.p, c.e, delta) || c.p >= c.e)
@@ -134,28 +177,8 @@ namespace {
                 const uint8_t d1 = c.p[0], d2 = need == 2 ? c.p[1] : 0;
                 c.p += need;
                 const uint8_t type = status & 0xF0;
-                if (type == 0x80 || type == 0x90) {
-                    ++st.total;
-                    if (type == 0x80)
-                        ++st.offs;
-                    ++st.hist[d1];
-                    st.sumPitch += d1;
-                    st.minPitch = std::min<int>(st.minPitch, d1);
-                    st.maxPitch = std::max<int>(st.maxPitch, d1);
-                    st.firstTick = std::min(st.firstTick, c.tick);
-                    st.lastTick = std::max(st.lastTick, c.tick);
-                    if (type == 0x90 && d2) {
-                        ++st.chans[status & 0x0F];
-                        ++st.velN;
-                        st.velSum += d2;
-                        st.velSq += double(d2) * d2;
-                    }
-                }
-                else if (type == 0xC0) {
-                    info.program = d1;
-                    continue;
-                }
-                else if (!(type == 0xB0 && (d1 == 64 || d1 == 66))) {
+                if (type != 0x80 && type != 0x90 && type != 0xC0 &&
+                    !(type == 0xB0 && (d1 == 64 || d1 == 66))) {
                     continue;
                 }
                 c.status = status;
@@ -178,6 +201,12 @@ namespace {
                     return false;
                 if (type == 0x03 && info.name.empty()) {
                     info.name.assign(reinterpret_cast<const char*>(m), take);
+                }
+                else if (type == 0x04 && channels.instrumentName.empty()) {
+                    channels.instrumentName.assign(reinterpret_cast<const char*>(m), take);
+                }
+                else if (type == 0x21 && take >= 1) {
+                    c.port = m[0];
                 }
                 else if (type == 0x58 && take >= 4 && m[1] < 8 && c.tick < meta.tsTick) {
                     meta.tsTick = c.tick;
@@ -211,55 +240,89 @@ namespace {
         return false;
     }
 
-    double drum_confidence(const SongTrack& info, const Stat& st) {
-        double confidence = 0.0;
-        if (!info.name.empty()) {
-            std::string lower = info.name;
-            std::transform(lower.begin(), lower.end(), lower.begin(),
-                [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-            static const char* const keywords[] = {
-                "drum", "drums", "ezdrummer", "addictive drums", "superior drummer",
-                "bfd", "drum kit", "drumkit", "percussion"
-            };
-            for (const char* k : keywords)
-                if (lower.find(k) != std::string::npos) {
-                    confidence += 1.0;
-                    break;
-                }
+    bool has_drum_label(std::string_view name) {
+        if (name.empty())
+            return false;
+        std::string words = " ";
+        for (unsigned char c : name) {
+            if (std::isalnum(c))
+                words.push_back(static_cast<char>(std::tolower(c)));
+            else if (words.back() != ' ')
+                words.push_back(' ');
         }
-        if (!st.total)
-            return confidence;
-        const double total = static_cast<double>(st.total);
-        double offRatio = st.offs / total;
-        confidence += offRatio < 0.1 ? 0.1 : (offRatio > 0.3 ? -0.1 : 0.0);
-        int range = st.maxPitch - st.minPitch;
-        confidence += range < 20 ? 0.3 : (range < 30 ? 0.2 : 0.0);
-        double dominant = *std::max_element(st.hist.begin(), st.hist.end()) / total;
-        confidence += dominant > 0.7 ? 0.2 : (dominant > 0.5 ? 0.1 : 0.0);
-        double avgPitch = st.sumPitch / total;
-        if (avgPitch >= 35 && avgPitch <= 81)
-            confidence += 0.1;
-        int used = 0, last = -1;
-        for (int ch = 0; ch < 16; ++ch)
-            if (st.chans[ch]) {
-                ++used;
-                last = ch;
+        if (words.back() != ' ')
+            words.push_back(' ');
+        if (words.find(" steel drums ") != std::string::npos)
+            return false;
+        constexpr std::string_view labels[] = {
+            " drum ", " drums ", " drumkit ", " ezdrummer ", " superior drummer ",
+            " bfd ", " percussion ", " snare ", " hi hat ", " hihat ", " cymbals "
+        };
+        return std::any_of(std::begin(labels), std::end(labels), [&](std::string_view label) {
+            return words.find(label) != std::string::npos;
+        });
+    }
+
+    bool route_instrument_events(Song& song, const std::vector<const ChannelTrack*>& channelByTrack,
+        midi::NoteHandlingMode pairing, const std::atomic<bool>* cancel) {
+        std::unordered_map<uint32_t, std::deque<uint32_t>> active;
+        const bool lifo = pairing == midi::NoteHandlingMode::LIFO;
+        size_t extraPedals = 0;
+        for (size_t i = 0; i < song.size(); ++i) {
+            if ((i & 0xffff) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+                return false;
+            auto& event = song.ev[i];
+            const uint32_t track = Song::track(event);
+            const auto& programs = channelByTrack[track]->programs;
+            if (programs.size() == 1)
+                continue;
+            const uint32_t kind = Song::kind(event);
+            const uint32_t note = Song::note(event);
+            const uint32_t key = (programs.front().index << 7) | note;
+            if (kind == Song::On) {
+                active[key].push_back(track);
             }
-        if (used == 1 && last == 9)
-            confidence += 0.5;
-        if (st.lastTick > st.firstTick) {
-            double density = total / (st.lastTick - st.firstTick + 1.0);
-            if (density > 0.03) confidence += 0.05;
-            if (density > 0.05) confidence += 0.05;
-            if (density > 0.1) confidence += 0.05;
+            else if (kind == Song::Off) {
+                const auto found = active.find(key);
+                if (found == active.end())
+                    continue;
+                auto& notes = found->second;
+                event = Song::pack(kind, lifo ? notes.back() : notes.front(), note, Song::vel(event));
+                if (lifo)
+                    notes.pop_back();
+                else
+                    notes.pop_front();
+            }
+            else {
+                // A channel pedal affects every instrument using that channel.
+                extraPedals += programs.size() - 1;
+            }
         }
-        if (st.velN) {
-            double mean = st.velSum / st.velN;
-            double var = st.velSq / st.velN - mean * mean;
-            if (std::sqrt(std::max(0.0, var)) < 10)
-                confidence += 0.05;
+        if (!extraPedals)
+            return true;
+        size_t i = song.size();
+        size_t out = i + extraPedals;
+        song.t.resize(out);
+        song.ev.resize(out);
+        while (i) {
+            --i;
+            if ((i & 0xffff) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+                return false;
+            const int64_t time = song.t[i];
+            const auto event = song.ev[i];
+            if (Song::kind(event) == Song::Pedal) {
+                const auto& programs = channelByTrack[Song::track(event)]->programs;
+                for (auto it = programs.rbegin(); it != programs.rend(); ++it) {
+                    song.t[--out] = time;
+                    song.ev[out] = Song::pack(Song::Pedal, it->index, Song::note(event), Song::vel(event));
+                }
+            }
+            else {
+                song.t[--out] = time;
+                song.ev[out] = event;
+            }
         }
-        return confidence;
+        return true;
     }
 
     void skip_notes(Song& song, midi::NoteHandlingMode pairing, double chance, std::mt19937_64& rng, bool beginner) {
@@ -1134,8 +1197,12 @@ std::shared_ptr<Song> load_song(const std::filesystem::path& path, const LoadOpt
         throw std::runtime_error("Invalid MIDI file: no tracks");
 
     const size_t nt = chunks.size();
+    if (nt > kMaxTracks)
+        throw std::runtime_error("Invalid MIDI file: too many tracks");
     song->tracks.resize(nt);
-    std::vector<Stat> stats(nt);
+    std::vector<TrackChannels> channels(nt);
+    std::vector<const ChannelTrack*> channelByTrack(nt);
+    std::array<std::array<uint8_t, 16>, 256> programsByPort{};
     std::vector<Cursor> cur(nt);
     Meta meta;
     // will never be enough for the fucking rush e players
@@ -1146,7 +1213,7 @@ std::shared_ptr<Song> load_song(const std::filesystem::path& path, const LoadOpt
     for (size_t i = 0; i < nt; ++i) {
         cur[i].p = d + chunks[i].first;
         cur[i].e = cur[i].p + chunks[i].second;
-        if (next(cur[i], song->tracks[i], stats[i], meta))
+        if (next(cur[i], song->tracks[i], channels[i], meta))
             heap.push((uint64_t(cur[i].tick) << 32) | i);
     }
 
@@ -1177,18 +1244,26 @@ std::shared_ptr<Song> load_song(const std::filesystem::path& path, const LoadOpt
         }
         else {
             const uint8_t type = c.status & 0xF0;
-            const uint32_t track = std::min<uint32_t>(ti, 0xFFFF);
-            uint32_t kind = type == 0xB0 ? Song::Pedal : (type == 0x90 && c.d2) ? Song::On : Song::Off;
-            song->t.push_back(std::llround(at));
-            song->ev.push_back(Song::pack(kind, track, c.d1, c.d2));
-            if (kind == Song::On) {
-                ++song->notes;
-                ++song->tracks[ti].notes;
+            const int ch = c.status & 0x0F;
+            auto& programs = song->format == 2 ? c.programs : programsByPort[c.port];
+            if (type == 0xC0) {
+                programs[ch] = c.d1;
+            }
+            else {
+                const uint32_t kind = type == 0xB0 ? Song::Pedal : (type == 0x90 && c.d2) ? Song::On : Song::Off;
+                const int program = kind == Song::On ? programs[ch] : -1;
+                const uint32_t track = channels[ti].route(*song, ti, ch, program, channelByTrack);
+                song->t.push_back(std::llround(at));
+                song->ev.push_back(Song::pack(kind, track, c.d1, c.d2));
+                if (kind == Song::On) {
+                    ++song->notes;
+                    ++song->tracks[track].notes;
+                }
             }
         }
 
         const uint8_t* before = c.p;
-        if (next(c, song->tracks[ti], stats[ti], meta))
+        if (next(c, song->tracks[ti], channels[ti], meta))
             heap.push((uint64_t(c.tick) << 32) | ti);
         consumed += static_cast<size_t>(c.p - before);
         if ((++counter & 0xFFFF) == 0) {
@@ -1206,24 +1281,38 @@ std::shared_ptr<Song> load_song(const std::filesystem::path& path, const LoadOpt
     song->tsNum = meta.tsNum;
     song->tsDen = meta.tsDen;
 
+    bool splitInstruments = false;
+    for (size_t i = 0; i < nt; ++i) {
+        SongTrack& original = song->tracks[i];
+        if (original.name.empty())
+            original.name = "Track " + std::to_string(i + 1);
+        original.instrument = gm_name(0);
+        const TrackChannels& source = channels[i];
+        size_t noteParts = 0;
+        for (const ChannelTrack& route : source.routes)
+            for (const ProgramTrack& entry : route.programs)
+                noteParts += song->tracks[entry.index].notes != 0;
+        const bool labeledDrums = noteParts == 1 &&
+            (has_drum_label(original.name) || has_drum_label(source.instrumentName));
+        for (int ch = 0; ch < static_cast<int>(source.routes.size()); ++ch) {
+            const auto& programs = source.routes[ch].programs;
+            splitInstruments = splitInstruments || programs.size() > 1;
+            for (const ProgramTrack& entry : programs) {
+                SongTrack& info = song->tracks[entry.index];
+                if (entry.index != i)
+                    info.name = original.name;
+                info.channel = ch;
+                info.program = entry.program;
+                const bool drumKit = ch == kDrumChannel || (labeledDrums && info.notes);
+                info.instrument = drumKit ? "Drum Kit" : gm_name(std::max(0, entry.program));
+                info.drums = opt.detectDrums && drumKit;
+            }
+        }
+    }
+    if (splitInstruments && !route_instrument_events(*song, channelByTrack, opt.pairing, cancel))
+        return nullptr;
     if (!finalize_song(*song, opt, cancel))
         return nullptr;
-
-    for (size_t i = 0; i < nt; ++i) {
-        SongTrack& info = song->tracks[i];
-        const Stat& st = stats[i];
-        if (info.name.empty())
-            info.name = "Track " + std::to_string(i + 1);
-        uint64_t best = 0;
-        for (int ch = 0; ch < 16; ++ch)
-            if (st.chans[ch] > best) {
-                best = st.chans[ch];
-                info.channel = ch;
-            }
-        info.instrument = info.program >= 0 ? gm_name(info.program) : info.channel == 9 ? "Drum Kit" : gm_name(0);
-        if (opt.detectDrums && info.notes)
-            info.drums = std::min(drum_confidence(info, st), 1.0) >= 0.8;
-    }
     if (progress)
         progress->store(100, std::memory_order_relaxed);
     return song; // HERE'S YOUR MIDI FILE. I HOPE IT WAS WORTH THE TRAUMA
