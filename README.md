@@ -8,23 +8,32 @@
 
 [![Stars](https://img.shields.io/github/stars/Zephkek/MIDIPlusPlus?style=for-the-badge&logo=github)](https://github.com/Zephkek/MIDIPlusPlus/stargazers)
 [![Issues](https://img.shields.io/github/issues/Zephkek/MIDIPlusPlus?style=for-the-badge&logo=github)](https://github.com/Zephkek/MIDIPlusPlus/issues)
-[![Upstream release](https://img.shields.io/github/v/release/Zephkek/MIDIPlusPlus?style=for-the-badge&logo=github&label=Upstream%20release&color=brightgreen)](https://github.com/Zephkek/MIDIPlusPlus/releases/latest)
+[![Fork release](https://img.shields.io/github/v/release/ITSTEPNOV/MIDIPlusPlus?style=for-the-badge&logo=github&label=Fork%20release&color=brightgreen)](https://github.com/ITSTEPNOV/MIDIPlusPlus/releases/latest)
 [![Users Love Us](https://img.shields.io/badge/SourceForge-Users%20Love%20Us-orange?style=for-the-badge&logo=sourceforge)](https://sourceforge.net/projects/midiplusplus/)
 [![Rising Star](https://img.shields.io/badge/SourceForge-Rising%20Star-orange?style=for-the-badge&logo=sourceforge)](https://sourceforge.net/projects/midiplusplus/)
 
 **MIDI++** plays MIDI files, or a MIDI keyboard, into Roblox pianos and any app that reads the keyboard.
 
+**[Download the fork for Windows x64](https://github.com/ITSTEPNOV/MIDIPlusPlus/releases/latest)**
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/ui-dark.png">
-  <img src="docs/ui-light.png" alt="MIDI++" width="651">
+  <img src="docs/ui-light.png" alt="MIDI++ fork with the MIDI library, audio preview controls, separate instrument rows and muted percussion" width="860">
 </picture>
 </div>
 
-MIDI++ was originally developed by Zeph (Zephkek). I created this fork to build on his work. [Original MIDI++ project](https://github.com/Zephkek/MIDIPlusPlus)
+Original MIDI++ by Zeph (Zephkek). Fork by ITSTEPNOV. [Original MIDI++ project](https://github.com/Zephkek/MIDIPlusPlus)
 
-This fork was modified through 2026-12-03. It adds audio preview, nested playlists, a resizable compact library, performance presets, JSON note sequences, and an interface in 11 languages.
+## What this fork adds
 
-## Features
+- **Instrument rows and percussion mute.** Mixed MIDI tracks split by channel and by instrument changes (`Program Change`). Each part has its own mute and solo controls. General MIDI percussion on channel 10 starts muted. Parts that share a channel and instrument throughout remain together.
+- **Audio preview.** Listen inside MIDI++ before sending notes to a game. Preview has its own volume control.
+- **Folder playlists and compact library.** Import a folder as a playlist named after it, browse nested folders and search in the resizable compact view.
+- **Performance presets.** Choose Original, Beginner, Intermediate, Maestro, Superman or Manual. Chord staggering varies when each key is pressed and how long it is held.
+- **Playable cues.** Try the opening chord note by note and then together, replay a note or chord while paused, or play the ending and fade-out separately.
+- **Interface and note sequences.** Switch among 11 languages, collapse the keyboard or log, and load `.notes.json` files from a model or script.
+
+## Features from the original project
 * **Every note lands:** held keys are released before they are pressed again, and notes that share a key (`t` and `T`) both play, even in one chord, and the longer one stays held.
 * **Low latency:** a real-time playback thread with a high resolution timer, one SendInput per chord, new notes first.
 * **Kernel streaming MIDI input** through KSMidi, with WinMM as a fallback.
@@ -35,7 +44,7 @@ This fork was modified through 2026-12-03. It adds audio preview, nested playlis
 * **Auto-transpose:** finds the song's key and moves the game piano so more notes land on plain keys, while the song keeps its pitch. Turn it on with `AUTO_TRANSPOSE.ENABLED` in `config.json`.
 
 ## Quick Start
-1. Download the latest release, unzip it and run `MIDI++.exe`.
+1. Download the Windows x64 ZIP from the [latest fork release](https://github.com/ITSTEPNOV/MIDIPlusPlus/releases/latest), unzip it and run `MIDI++.exe`.
 2. Put `.mid` files in the `midi` folder and pick a song.
 3. Click into the game and press **F1** (or press **Play**).
 

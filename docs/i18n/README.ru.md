@@ -8,21 +8,32 @@
 
 [![Stars](https://img.shields.io/github/stars/Zephkek/MIDIPlusPlus?style=for-the-badge&logo=github)](https://github.com/Zephkek/MIDIPlusPlus/stargazers)
 [![Issues](https://img.shields.io/github/issues/Zephkek/MIDIPlusPlus?style=for-the-badge&logo=github)](https://github.com/Zephkek/MIDIPlusPlus/issues)
-[![Download](https://img.shields.io/github/v/release/Zephkek/MIDIPlusPlus?style=for-the-badge&logo=github&label=Download&color=brightgreen)](https://github.com/Zephkek/MIDIPlusPlus/releases/latest)
+[![Fork release](https://img.shields.io/github/v/release/ITSTEPNOV/MIDIPlusPlus?style=for-the-badge&logo=github&label=Fork%20release&color=brightgreen)](https://github.com/ITSTEPNOV/MIDIPlusPlus/releases/latest)
 [![Users Love Us](https://img.shields.io/badge/SourceForge-Users%20Love%20Us-orange?style=for-the-badge&logo=sourceforge)](https://sourceforge.net/projects/midiplusplus/)
 [![Rising Star](https://img.shields.io/badge/SourceForge-Rising%20Star-orange?style=for-the-badge&logo=sourceforge)](https://sourceforge.net/projects/midiplusplus/)
 
 **MIDI++** передаёт ноты из MIDI-файлов и с MIDI-клавиатуры в виртуальные пианино Roblox и другие приложения, принимающие клавиатурный ввод.
 
+**[Скачать сборку форка для Windows x64](https://github.com/ITSTEPNOV/MIDIPlusPlus/releases/latest)**
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../ui-dark.png">
-  <img src="../ui-light.png" alt="MIDI++" width="651">
+  <img src="../ui-light.png" alt="Форк MIDI++ с библиотекой MIDI, предпрослушиванием и отдельными дорожками инструментов и ударных" width="860">
 </picture>
 </div>
 
-Оригинальный MIDI++ разработал Zeph (Zephkek). Я создал этот форк, чтобы продолжить его работу. [Оригинальный проект MIDI++](https://github.com/Zephkek/MIDIPlusPlus)
+Оригинальный MIDI++ разработал Zeph (Zephkek). Автор форка — ITSTEPNOV. [Оригинальный проект MIDI++](https://github.com/Zephkek/MIDIPlusPlus)
 
-## Возможности
+## Что добавлено в форке
+
+- **Разделение инструментов и автозаглушение ударных.** Смешанные дорожки разделяются по MIDI-каналам и сменам инструмента (`Program Change`). У каждой партии есть заглушение и соло. Ударные General MIDI на канале 10 заглушаются при загрузке. Партии с одинаковым каналом и инструментом остаются в одной строке.
+- **Предпрослушивание.** MIDI можно послушать в самой программе перед выводом в игру. Громкость предпрослушивания регулируется отдельно.
+- **Плейлисты и компактная библиотека.** Импортированная папка становится плейлистом со своим именем. В компактном режиме можно раскрывать вложенные папки, искать по библиотеке и менять ширину окна.
+- **Манеры исполнения.** Оригинал, новичок, средний режим, маэстро, супермен и ручной режим. Разнос аккордов варьирует момент нажатия и длительность удержания каждой клавиши.
+- **Фрагменты песни.** Вступительный аккорд можно сыграть по нотам и затем целиком, на паузе — повторить ноту или аккорд, а финал и затухание запустить отдельно.
+- **Интерфейс и нотные последовательности.** 11 языков, сворачиваемые клавиатура и журнал, загрузка файлов `.notes.json` от модели или скрипта.
+
+## Возможности оригинала
 - **Все ноты звучат.** Перед повторным нажатием программа отпускает зажатую клавишу. Если две ноты используют одну клавишу (`t` и `T`), прозвучат обе, даже в аккорде. Более длинная нота остаётся зажатой.
 - **Низкая задержка.** Поток воспроизведения работает в реальном времени с точным таймером и одним вызовом `SendInput` на аккорд. Новые ноты идут первыми.
 - **Потоковый MIDI-ввод на уровне ядра** через KSMidi с WinMM в качестве запасного варианта.
@@ -33,7 +44,7 @@
 - **Автотранспонирование.** Определяет тональность и перенастраивает пианино в игре, чтобы чаще использовать обычные клавиши и сохранять высоту нот. Включается через `AUTO_TRANSPOSE.ENABLED` в `config.json`.
 
 ## Быстрый старт
-1. Скачайте последний выпуск, распакуйте его и запустите `MIDI++.exe`.
+1. Скачайте ZIP для Windows x64 со страницы [актуального выпуска форка](https://github.com/ITSTEPNOV/MIDIPlusPlus/releases/latest), распакуйте его и запустите `MIDI++.exe`.
 2. Поместите файлы `.mid` в папку `midi` и выберите трек.
 3. Кликните в окно игры и нажмите **F1** либо нажмите **«Играть в игре»** в MIDI++.
 
