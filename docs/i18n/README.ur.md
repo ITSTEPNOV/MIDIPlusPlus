@@ -15,8 +15,8 @@
 **MIDI++**، MIDI فائل یا MIDI کی بورڈ کے نوٹ Roblox کے ورچوئل پیانو اور کی بورڈ ان پٹ قبول کرنے والی دوسری ایپس میں بجاتا ہے۔
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../ui-dark.png">
-  <img src="../ui-light.png" alt="MIDI++" width="651">
+  <source media="(prefers-color-scheme: dark)" srcset="../fork-window-dark.png">
+  <img src="../fork-window-light.png" alt="MIDI++" width="651">
 </picture>
 </div>
 

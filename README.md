@@ -17,8 +17,8 @@
 **[Download the fork for Windows x64](https://github.com/ITSTEPNOV/MIDIPlusPlus/releases/latest)**
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/ui-dark.png">
-  <img src="docs/ui-light.png" alt="MIDI++ fork with the MIDI library, audio preview controls, separate instrument rows and muted percussion" width="860">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/fork-window-dark.png">
+  <img src="docs/fork-window-light.png" alt="MIDI++ fork with the MIDI library, audio preview controls, separate instrument rows and muted percussion" width="860">
 </picture>
 </div>
 

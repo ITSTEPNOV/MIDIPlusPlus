@@ -15,8 +15,8 @@
 **MIDI++** reproduce archivos MIDI y envía las notas de un teclado MIDI a los pianos de Roblox y a otras aplicaciones que aceptan entrada de teclado.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../ui-dark.png">
-  <img src="../ui-light.png" alt="MIDI++" width="651">
+  <source media="(prefers-color-scheme: dark)" srcset="../fork-window-dark.png">
+  <img src="../fork-window-light.png" alt="MIDI++" width="651">
 </picture>
 </div>
 

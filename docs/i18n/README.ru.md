@@ -17,8 +17,8 @@
 **[Скачать сборку форка для Windows x64](https://github.com/ITSTEPNOV/MIDIPlusPlus/releases/latest)**
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../ui-dark.png">
-  <img src="../ui-light.png" alt="Форк MIDI++ с библиотекой MIDI, предпрослушиванием и отдельными дорожками инструментов и ударных" width="860">
+  <source media="(prefers-color-scheme: dark)" srcset="../fork-window-dark.png">
+  <img src="../fork-window-light.png" alt="Форк MIDI++ с библиотекой MIDI, предпрослушиванием и отдельными дорожками инструментов и ударных" width="860">
 </picture>
 </div>
 

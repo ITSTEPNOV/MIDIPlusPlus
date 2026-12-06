@@ -15,8 +15,8 @@
 **MIDI++** 可以将 MIDI 文件或 MIDI 键盘演奏发送到 Roblox 的虚拟钢琴，以及其他接收键盘输入的应用。
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../ui-dark.png">
-  <img src="../ui-light.png" alt="MIDI++" width="651">
+  <source media="(prefers-color-scheme: dark)" srcset="../fork-window-dark.png">
+  <img src="../fork-window-light.png" alt="MIDI++" width="651">
 </picture>
 </div>
 

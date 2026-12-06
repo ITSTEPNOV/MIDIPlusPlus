@@ -15,8 +15,8 @@
 **MIDI++** किसी MIDI फ़ाइल या MIDI कीबोर्ड के सुर Roblox के वर्चुअल पियानो और कीबोर्ड इनपुट लेने वाले दूसरे ऐप में बजाता है।
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../ui-dark.png">
-  <img src="../ui-light.png" alt="MIDI++" width="651">
+  <source media="(prefers-color-scheme: dark)" srcset="../fork-window-dark.png">
+  <img src="../fork-window-light.png" alt="MIDI++" width="651">
 </picture>
 </div>
 
