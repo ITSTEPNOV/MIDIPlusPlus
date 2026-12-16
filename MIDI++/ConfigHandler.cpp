@@ -147,6 +147,8 @@ namespace midi {
         hotkeys = {};
         ui = {};
         playlistFiles.clear();
+        hiddenLibraryFolders.clear();
+        importedFolderSources.clear();
         key_mappings.clear();
 
         key_mappings["LIMITED"] = {
@@ -390,6 +392,15 @@ namespace midi {
                 if (f.is_string())
                     playlistFiles.push_back(f.get<std::string>());
 
+        if (auto it = j.find("HIDDEN_LIBRARY_FOLDERS"); it != j.end() && it->is_array())
+            for (const json& folder : *it)
+                if (folder.is_string())
+                    hiddenLibraryFolders.push_back(folder.get<std::string>());
+        if (auto it = j.find("IMPORTED_FOLDER_SOURCES"); it != j.end() && it->is_object())
+            for (const auto& [folder, source] : it->items())
+                if (source.is_string())
+                    importedFolderSources.emplace(folder, source.get<std::string>());
+
         if (auto it = j.find("KEY_MAPPINGS"); it != j.end()) {
             if (!it->is_object()) {
                 warn.push_back("KEY_MAPPINGS is not an object, using the default keys");
@@ -495,6 +506,8 @@ namespace midi {
             {"previewVolume", ui.previewVolume}
         };
         j["PLAYLIST_FILES"] = playlistFiles;
+        j["HIDDEN_LIBRARY_FOLDERS"] = hiddenLibraryFolders;
+        j["IMPORTED_FOLDER_SOURCES"] = importedFolderSources;
         j["KEY_MAPPINGS"] = key_mappings;
 
         std::string data = j.dump(4);

@@ -51,6 +51,7 @@ namespace {
     constexpr UINT_PTR IDT_FRAME = 1;
     constexpr UINT_PTR IDT_STATS = 2;
     constexpr UINT_PTR IDT_DEVICES = 3;
+    constexpr UINT_PTR IDT_LIBRARY = 4;
     constexpr int kCompactHeight = 202;
     constexpr int kPianoTop = 500;
     constexpr int kPianoHeaderHeight = 22;
@@ -71,6 +72,7 @@ namespace {
         ID_EDIT_LOG, ID_BTN_CLEARLOG, ID_BTN_KEYDN, ID_BTN_KEYUP, ID_BTN_LOOP, ID_BTN_COMPACT, ID_BTN_PREVIEW,
         ID_BTN_NEW_PLAYLIST, ID_BTN_IMPORT_FOLDER, ID_BTN_LANGUAGE, ID_SLIDER_PREVIEW_VOLUME,
         ID_BTN_INTRO, ID_BTN_REPEAT_NOTE, ID_BTN_ENDING, ID_BTN_FADE, ID_BTN_TOGGLE_LOG, ID_BTN_TOGGLE_PIANO,
+        ID_BTN_IMPORT_SONG,
     };
 
     enum Hotkey : WPARAM { HK_PLAY, HK_REWIND, HK_SKIP, HK_STOP };
@@ -101,6 +103,7 @@ namespace {
         fs::path folder;
         size_t tracks = 0;
         std::wstring error;
+        fs::path source;
     };
 
     struct Panel {
@@ -146,6 +149,10 @@ namespace {
         std::thread importer;
         std::atomic<bool> cancelImport{ false };
         ImportedPlaylist importResult;
+        bool syncingLibrary = false;
+        bool sourceUpdatePending = true;
+        HANDLE libraryWatch = INVALID_HANDLE_VALUE;
+        std::map<fs::path, HANDLE> sourceWatches;
         std::atomic<bool> cancelLoad{ false };
         std::atomic<int> loadProgress{ 0 };
         uint64_t loadSeq = 0;
@@ -661,18 +668,12 @@ namespace {
         };
         if (g.compact) {
             panel(ui::tr(L"Library", L"Треки"), m, S(6), lw, S(188));
-            const bool narrowLibrary = lw < S(198);
-            if (narrowLibrary) {
-                const int buttonWidth = (liw - gap) / 2;
-                at(ID_BTN_REFRESH, lx, S(164), buttonWidth, bh);
-                at(ID_BTN_LOAD, lx + buttonWidth + gap, S(164), liw - buttonWidth - gap, bh);
-            }
-            else {
-                at(ID_BTN_REFRESH, m + lw - S(148), S(7), S(72), S(18));
-                at(ID_BTN_LOAD, m + lw - S(72), S(7), S(64), S(18));
-            }
+            at(ID_BTN_IMPORT_SONG, m + lw - S(65), S(7), S(57), S(18));
+            const int buttonWidth = (liw - gap) / 2;
+            at(ID_BTN_REFRESH, lx, S(164), buttonWidth, bh);
+            at(ID_BTN_LOAD, lx + buttonWidth + gap, S(164), liw - buttonWidth - gap, bh);
             frame(g.search, lx, S(28), liw, S(22));
-            frame(g.list, lx, S(56), liw, S(narrowLibrary ? 102 : 130));
+            frame(g.list, lx, S(56), liw, S(102));
 
             const int nx = x0 + S(10), nw = rw - S(20), vw = S(196);
             panel(ui::tr(L"Now Playing", L"Воспроизведение"), x0, S(6), rw, S(188));
@@ -712,7 +713,8 @@ namespace {
         frame(g.search, lx, S(28), liw, S(22));
         put(g.sortCombo, lx, S(56), S(136), S(300));
         at(ID_BTN_REFRESH, lx + S(140), S(55), liw - S(140), bh);
-        frame(g.list, lx, S(85), liw, S(237));
+        at(ID_BTN_IMPORT_SONG, lx, S(84), S(92), bh);
+        frame(g.list, lx, S(114), liw, S(208));
         const int nav = S(ui::russian() ? 43 : 50);
         const int modes = 2 * (nav + gap), sw = (liw - modes - gap) / 2;
         at(ID_BTN_PREV, lx, S(330), nav, bh);
@@ -879,6 +881,13 @@ namespace {
         return text;
     }
 
+    auto hidden_folder(const fs::path& folder) {
+        auto& hidden = cfg().hiddenLibraryFolders;
+        const auto key = lowercase(folder.lexically_relative(kLibrary).wstring());
+        return std::find_if(hidden.begin(), hidden.end(),
+            [&](const std::string& name) { return lowercase(widen(name)) == key; });
+    }
+
     std::vector<Item> read_folder(const fs::path& folder, int depth) {
         std::vector<Item> items;
         std::error_code ec;
@@ -893,7 +902,8 @@ namespace {
                 continue;
             item.folder = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             if (item.folder && ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
-                (depth == 0 && lowercase(item.name).starts_with(kImportPrefix))))
+                (depth == 0 && lowercase(item.name).starts_with(kImportPrefix)) ||
+                hidden_folder(item.path) != cfg().hiddenLibraryFolders.end()))
                 continue;
             if (!item.folder) {
                 if (!song_file(item.path))
@@ -1046,6 +1056,14 @@ namespace {
         }
     }
 
+    void remove_library_folder(const fs::path& folder) {
+        if (hidden_folder(folder) == cfg().hiddenLibraryFolders.end()) {
+            cfg().hiddenLibraryFolders.push_back(narrow(folder.lexically_relative(kLibrary).wstring()));
+            save_config();
+            refresh_list(folder.parent_path());
+        }
+    }
+
     void toggle_favorite(const fs::path& source) {
         std::error_code ec;
         const fs::path favDir = kLibrary / L"favorite";
@@ -1121,8 +1139,10 @@ namespace {
     void add_to_playlist(const fs::path& source, const fs::path& folder) {
         const fs::path target = folder / source.filename();
         std::error_code ec;
-        if (!fs::copy_file(source, target, fs::copy_options::none, ec)) {
-            const std::wstring message = source == target || ec == std::errc::file_exists
+        const bool alreadyHere = fs::equivalent(source, target, ec);
+        ec.clear();
+        if (!alreadyHere && !fs::copy_file(source, target, fs::copy_options::none, ec)) {
+            const std::wstring message = ec == std::errc::file_exists
                 ? ui::tr(L"This playlist already has a MIDI file with that name.", L"В плейлисте уже есть MIDI-файл с таким именем.")
                 : ui::tr(L"Could not add MIDI to the playlist. ", L"Не удалось добавить MIDI в плейлист. ") + widen(ec.message());
             MessageBoxW(g.wnd, message.c_str(), ui::tr(L"Add to playlist", L"Добавить в плейлист"), MB_OK | MB_ICONWARNING);
@@ -1131,9 +1151,12 @@ namespace {
         reveal_folder(folder);
         SetWindowTextW(g.search, L"");
         refresh_list(target);
+        const auto selected = SendMessageW(g.list, LB_GETCURSEL, 0, 0);
+        if (selected != LB_ERR)
+            SendMessageW(g.list, LB_SETTOPINDEX, selected, 0);
     }
 
-    HRESULT pick_import_folder(fs::path& path) {
+    HRESULT pick_import_path(fs::path& path, bool folder) {
         const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         if (FAILED(initialized))
             return initialized;
@@ -1148,10 +1171,19 @@ namespace {
             return hr;
         FILEOPENDIALOGOPTIONS options{};
         if (SUCCEEDED(hr = dialog->GetOptions(&options)))
-            hr = dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+            hr = dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+                (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST));
         if (FAILED(hr))
             return hr;
-        dialog->SetTitle(ui::tr(L"Import MIDI folder as a playlist", L"Импорт папки MIDI в плейлист"));
+        if (!folder) {
+            const COMDLG_FILTERSPEC filter[] = {
+                {ui::tr(L"Supported song files", L"Поддерживаемые файлы"), L"*.mid;*.midi;*.rmi;*.kar;*.notes.json"}
+            };
+            if (FAILED(hr = dialog->SetFileTypes(static_cast<UINT>(std::size(filter)), filter)))
+                return hr;
+        }
+        dialog->SetTitle(folder ? ui::tr(L"Import MIDI folder as a playlist", L"Импорт папки MIDI в плейлист")
+            : ui::tr(L"Add a song", L"Добавить песню"));
         dialog->SetOkButtonLabel(ui::tr(L"Import", L"Импорт"));
         if (FAILED(hr = dialog->Show(g.wnd)))
             return hr;
@@ -1164,6 +1196,19 @@ namespace {
         const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> selected(name, CoTaskMemFree);
         path = selected.get();
         return S_OK;
+    }
+
+    void import_song(const fs::path& folder) {
+        fs::path source;
+        const HRESULT hr = pick_import_path(source, false);
+        if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED))
+            return;
+        if (FAILED(hr) || !song_file(source)) {
+            MessageBoxW(g.wnd, ui::tr(L"Choose a supported song file.", L"Выберите песню поддерживаемого формата."),
+                ui::tr(L"Add a song", L"Добавить песню"), MB_OK | MB_ICONWARNING);
+            return;
+        }
+        add_to_playlist(source, folder);
     }
 
     struct ImportStaging {
@@ -1180,10 +1225,24 @@ namespace {
         }
     };
 
-    ImportedPlaylist import_playlist(const fs::path& selected) {
-        const fs::path name = selected.filename();
+    bool safe_playlist_directory(const fs::path& library, const fs::path& folder) {
+        fs::path current = library;
+        for (const auto& part : folder.lexically_relative(library)) {
+            current /= part;
+            const DWORD attrs = GetFileAttributesW(current.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES &&
+                (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)))
+                return false;
+        }
+        return true;
+    }
+
+    ImportedPlaylist import_playlist(const fs::path& selected, fs::path name = {}) {
+        if (name.empty())
+            name = selected.filename();
         ImportedPlaylist result;
-        if (name.empty() || _wcsicmp(name.c_str(), L"favorite") == 0 || lowercase(name.wstring()).starts_with(kImportPrefix)) {
+        if (name.empty() || name.filename() != name || name == L"." || name == L".." ||
+            _wcsicmp(name.c_str(), L"favorite") == 0 || lowercase(name.wstring()).starts_with(kImportPrefix)) {
             result.error = ui::tr(L"Choose a named folder that can be used as a playlist.", L"Выберите папку с именем, которое можно использовать для плейлиста.");
             return result;
         }
@@ -1194,24 +1253,19 @@ namespace {
             [](const fs::path& a, const fs::path& b) {
                 return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
             });
-        if (shared.first == source.end()) {
+        if (shared.first == source.end() || shared.second == library.end()) {
             result.error = ui::tr(L"Choose a folder that does not contain the MIDI++ library.", L"Выберите папку, которая находится вне библиотеки MIDI++ и не содержит её.");
             return result;
         }
         result.folder = kLibrary / name;
         const fs::path destination = library / name;
-        if (fs::exists(fs::symlink_status(destination))) {
-            result.error = ui::tr(L"A playlist or file with this name already exists in the library.", L"В библиотеке уже есть плейлист или файл с таким именем.");
+        if (!safe_playlist_directory(library, destination)) {
+            result.error = ui::tr(L"Cannot use this name for a playlist.", L"Это имя нельзя использовать для плейлиста.");
             return result;
         }
+        const bool updating = fs::is_directory(fs::symlink_status(destination));
 
-        const fs::path temporary = library / (kImportPrefix + std::to_wstring(GetCurrentProcessId()) +
-            L"-" + std::to_wstring(GetTickCount64()));
-        if (!fs::create_directory(temporary)) {
-            result.error = ui::tr(L"Could not prepare a temporary folder for the import.", L"Не удалось подготовить временную папку для импорта.");
-            return result;
-        }
-        ImportStaging staging{ temporary, library };
+        std::vector<fs::path> pending;
         for (auto it = fs::recursive_directory_iterator(source); it != fs::recursive_directory_iterator(); ++it) {
             if (g.cancelImport.load())
                 return {};
@@ -1232,17 +1286,52 @@ namespace {
             }
             if ((attrs & FILE_ATTRIBUTE_DIRECTORY) || !song_file(entry.path()))
                 continue;
-            const fs::path copied = staging.directory / entry.path().lexically_relative(source);
-            fs::create_directories(copied.parent_path());
-            fs::copy_file(entry.path(), copied, fs::copy_options::none);
-            ++result.tracks;
+            const fs::path relative = entry.path().lexically_relative(source);
+            if (updating && fs::exists(fs::symlink_status(destination / relative)))
+                continue;
+            pending.push_back(relative);
         }
-        if (!result.tracks) {
+        result.source = source;
+        if (updating && pending.empty())
+            return result;
+        if (!updating && pending.empty()) {
             result.error = ui::tr(L"No supported song files were found in this folder.", L"В папке нет треков поддерживаемого формата.");
             return result;
         }
         if (g.cancelImport.load())
             return {};
+        const fs::path temporary = library / (kImportPrefix + std::to_wstring(GetCurrentProcessId()) +
+            L"-" + std::to_wstring(GetTickCount64()));
+        if (!fs::create_directory(temporary)) {
+            result.error = ui::tr(L"Could not prepare a temporary folder for the import.", L"Не удалось подготовить временную папку для импорта.");
+            return result;
+        }
+        ImportStaging staging{ temporary, library };
+        for (const fs::path& relative : pending) {
+            if (g.cancelImport.load())
+                return {};
+            const fs::path copied = staging.directory / relative;
+            fs::create_directories(copied.parent_path());
+            fs::copy_file(source / relative, copied, fs::copy_options::none);
+        }
+        if (updating) {
+            for (const fs::path& relative : pending) {
+                if (g.cancelImport.load())
+                    return {};
+                const fs::path target = destination / relative;
+                if (!safe_playlist_directory(library, target.parent_path()))
+                    continue;
+                fs::create_directories(target.parent_path());
+                if (MoveFileW((staging.directory / relative).c_str(), target.c_str()))
+                    ++result.tracks;
+                else {
+                    const DWORD error = GetLastError();
+                    if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS)
+                        throw std::system_error(static_cast<int>(error), std::system_category(), "Adding a new song to the playlist");
+                }
+            }
+            return result;
+        }
         if (!MoveFileW(staging.directory.c_str(), destination.c_str())) {
             const DWORD error = GetLastError();
             if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) {
@@ -1252,6 +1341,7 @@ namespace {
             throw std::system_error(static_cast<int>(error), std::system_category(), "Saving the imported playlist");
         }
         staging.directory.clear();
+        result.tracks = pending.size();
         return result;
     }
 
@@ -1259,13 +1349,25 @@ namespace {
         if (g.importer.joinable())
             return;
         fs::path source;
-        const HRESULT hr = pick_import_folder(source);
+        const HRESULT hr = pick_import_path(source, true);
         if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED))
             return;
         if (FAILED(hr)) {
             MessageBoxW(g.wnd, ui::tr(L"Could not open the folder picker.", L"Не удалось открыть выбор папки."),
                 ui::tr(L"Import folder", L"Импорт папки"), MB_OK | MB_ICONWARNING);
             return;
+        }
+        const auto filename = lowercase(source.filename().wstring());
+        for (const auto& [folder, previous] : cfg().importedFolderSources) {
+            if (lowercase(widen(folder)) != filename)
+                continue;
+            std::error_code ec;
+            if (!fs::equivalent(source, fs::path(widen(previous)), ec)) {
+                MessageBoxW(g.wnd, ui::tr(L"A playlist with this name is already connected to a different source folder.",
+                    L"Плейлист с этим именем уже связан с другой исходной папкой."),
+                    ui::tr(L"Import folder", L"Импорт папки"), MB_OK | MB_ICONWARNING);
+                return;
+            }
         }
         g.cancelImport.store(false);
         g.importer = std::thread([source, wnd = g.wnd] {
@@ -1291,16 +1393,97 @@ namespace {
         SetWindowTextW(button, ui::tr(L"Import folder", L"Из папки"));
         EnableWindow(button, TRUE);
         const auto result = std::move(g.importResult);
+        if (g.syncingLibrary) {
+            g.syncingLibrary = false;
+            refresh_list();
+            return;
+        }
         if (!result.error.empty()) {
             MessageBoxW(g.wnd, result.error.c_str(), ui::tr(L"Import folder", L"Импорт папки"), MB_OK | MB_ICONWARNING);
             return;
         }
         if (result.folder.empty())
             return;
+        cfg().importedFolderSources[narrow(result.folder.filename().wstring())] = narrow(result.source.wstring());
+        const auto hidden = hidden_folder(result.folder);
+        if (hidden != cfg().hiddenLibraryFolders.end())
+            cfg().hiddenLibraryFolders.erase(hidden);
+        save_config();
         reveal_folder(result.folder);
         SetWindowTextW(g.search, L"");
         refresh_list(result.folder);
         say("[Library] Imported %zu tracks into %s", result.tracks, narrow(result.folder.filename().wstring()).c_str());
+    }
+
+    HANDLE watch_folder(const fs::path& folder) {
+        return FindFirstChangeNotificationW(folder.c_str(), TRUE,
+            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
+    }
+
+    bool folder_changed(HANDLE& watch) {
+        if (watch == INVALID_HANDLE_VALUE)
+            return false;
+        const DWORD status = WaitForSingleObject(watch, 0);
+        if (status == WAIT_TIMEOUT)
+            return false;
+        if (status == WAIT_FAILED || !FindNextChangeNotification(watch)) {
+            FindCloseChangeNotification(watch);
+            watch = INVALID_HANDLE_VALUE;
+        }
+        return true;
+    }
+
+    void poll_library() {
+        bool libraryChanged = folder_changed(g.libraryWatch);
+        if (g.libraryWatch == INVALID_HANDLE_VALUE) {
+            g.libraryWatch = watch_folder(kLibrary);
+            libraryChanged = libraryChanged || g.libraryWatch != INVALID_HANDLE_VALUE;
+        }
+        if (libraryChanged)
+            refresh_list();
+        for (const auto& [name, path] : cfg().importedFolderSources) {
+            if (hidden_folder(kLibrary / widen(name)) != cfg().hiddenLibraryFolders.end())
+                continue;
+            const fs::path source = widen(path);
+            auto found = g.sourceWatches.find(source);
+            if (found == g.sourceWatches.end()) {
+                g.sourceWatches.emplace(source, watch_folder(source));
+                g.sourceUpdatePending = true;
+            }
+            else if (folder_changed(found->second)) {
+                g.sourceUpdatePending = true;
+            }
+        }
+        if (!g.sourceUpdatePending || g.importer.joinable())
+            return;
+        g.sourceUpdatePending = false;
+        std::map<std::string, std::string> sources;
+        for (const auto& [name, path] : cfg().importedFolderSources)
+            if (hidden_folder(kLibrary / widen(name)) == cfg().hiddenLibraryFolders.end())
+                sources.emplace(name, path);
+        if (sources.empty())
+            return;
+        g.syncingLibrary = true;
+        EnableWindow(GetDlgItem(g.wnd, ID_BTN_IMPORT_FOLDER), FALSE);
+        g.cancelImport.store(false);
+        g.importResult = {};
+        g.importer = std::thread([sources = std::move(sources), wnd = g.wnd] {
+            for (const auto& [name, path] : sources) {
+                if (g.cancelImport.load())
+                    break;
+                try {
+                    const auto result = import_playlist(fs::path(widen(path)), fs::path(widen(name)));
+                    if (result.tracks)
+                        say("[Library] Added %zu new tracks to %s", result.tracks, name.c_str());
+                    else if (!result.error.empty())
+                        say("[Library] %s", narrow(result.error).c_str());
+                }
+                catch (const std::exception& error) {
+                    say("[Library] Could not update %s: %s", name.c_str(), error.what());
+                }
+            }
+            PostMessageW(wnd, WM_APP_IMPORTED, 0, 0);
+        });
     }
 
     std::wstring menu_text(std::wstring text) {
@@ -1310,13 +1493,16 @@ namespace {
     }
 
     void library_menu(int row, POINT point) {
-        constexpr UINT newId = 1, favoriteId = 2, toggleId = 3, firstFolderId = 10;
+        constexpr UINT newId = 1, favoriteId = 2, toggleId = 3, addSongId = 4, removeId = 5,
+            restoreId = 6, firstFolderId = 10;
         const Item* item = row >= 0 && row < static_cast<int>(g.shown.size()) ? &g.items[g.shown[row]] : nullptr;
         const fs::path path = item ? item->path : fs::path{};
         const bool isFolder = item && item->folder;
         HMENU menu = CreatePopupMenu();
         if (!menu)
             return;
+        const fs::path targetFolder = !item ? kLibrary : isFolder ? path : path.parent_path();
+        AppendMenuW(menu, MF_STRING, addSongId, ui::tr(L"Add a song...", L"Добавить песню…"));
         std::vector<fs::path> destinations;
         if (item && !isFolder) {
             AppendMenuW(menu, MF_STRING, favoriteId, item->favorite ? ui::tr(L"Remove from Favorites", L"Убрать из избранного") : ui::tr(L"Add to Favorites", L"Добавить в избранное"));
@@ -1339,8 +1525,11 @@ namespace {
             if (isFolder) {
                 const bool expanded = g.searchQuery.empty() ? g.expanded.contains(path) : !g.collapsedSearch.contains(path);
                 AppendMenuW(menu, MF_STRING, toggleId, expanded ? ui::tr(L"Collapse", L"Свернуть") : ui::tr(L"Expand", L"Раскрыть"));
+                AppendMenuW(menu, MF_STRING, removeId, ui::tr(L"Remove folder from list", L"Убрать папку из списка"));
             }
         }
+        if (!cfg().hiddenLibraryFolders.empty())
+            AppendMenuW(menu, MF_STRING, restoreId, ui::tr(L"Show hidden folders", L"Показать скрытые папки"));
         const UINT command = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
             point.x, point.y, 0, g.wnd, nullptr));
         DestroyMenu(menu);
@@ -1353,6 +1542,16 @@ namespace {
             toggle_favorite(path);
         else if (command == toggleId)
             toggle_folder(path);
+        else if (command == addSongId)
+            import_song(targetFolder);
+        else if (command == removeId)
+            remove_library_folder(path);
+        else if (command == restoreId) {
+            cfg().hiddenLibraryFolders.clear();
+            save_config();
+            g.sourceUpdatePending = true;
+            refresh_list();
+        }
         else if (command >= firstFolderId && command - firstFolderId < destinations.size())
             add_to_playlist(path, destinations[command - firstFolderId]);
     }
@@ -1799,7 +1998,7 @@ namespace {
         static constexpr int ids[] = { ID_BTN_PREV, ID_BTN_PLAY, ID_BTN_NEXT, ID_BTN_RESTART, ID_BTN_REW, ID_BTN_SKIP,
             ID_BTN_SPEEDDN, ID_BTN_SPEEDUP, ID_BTN_KEYDN, ID_BTN_KEYUP, ID_BTN_COMPACT, ID_BTN_PREVIEW,
             ID_BTN_STOP, ID_BTN_LANGUAGE, ID_BTN_LEGIT, ID_BTN_INTRO, ID_BTN_REPEAT_NOTE, ID_BTN_ENDING, ID_BTN_FADE,
-            ID_SEARCH, ID_LB_MIDI, ID_BTN_REFRESH, ID_BTN_LOAD };
+            ID_SEARCH, ID_LB_MIDI, ID_BTN_REFRESH, ID_BTN_LOAD, ID_BTN_IMPORT_SONG };
         for (int id : ids)
             if (GetDlgItem(g.wnd, id) == c)
                 return true;
@@ -2455,6 +2654,7 @@ namespace {
         g.search = control(L"edit", L"", ES_AUTOHSCROLL | WS_TABSTOP, ID_SEARCH);
         g.sortCombo = control(L"combobox", nullptr, comboStyle, ID_CB_SORT);
         button(L"Refresh", L"Обновить", ID_BTN_REFRESH);
+        button(L"+ MIDI", ID_BTN_IMPORT_SONG);
         button(L"+ Playlist", L"+ Плейлист", ID_BTN_NEW_PLAYLIST);
         button(L"", ID_BTN_IMPORT_FOLDER);
         g.list = control(L"listbox", nullptr,
@@ -2550,6 +2750,7 @@ namespace {
         apply_theme();
         fill_devices();
         refresh_list();
+        g.libraryWatch = watch_folder(kLibrary);
         refresh_piano_keys();
         localize_main();
         show_speed();
@@ -2557,6 +2758,7 @@ namespace {
         SetLayeredWindowAttributes(wnd, 0, static_cast<BYTE>(c.ui.opacity), LWA_ALPHA);
         SetTimer(wnd, IDT_FRAME, 16, nullptr);
         SetTimer(wnd, IDT_STATS, 500, nullptr);
+        SetTimer(wnd, IDT_LIBRARY, 750, nullptr);
     }
 
     void on_command(HWND wnd, int id, int code) {
@@ -2578,6 +2780,8 @@ namespace {
             break;
         case ID_BTN_REFRESH:
             refresh_list();
+            g.sourceUpdatePending = true;
+            std::erase_if(g.sourceWatches, [](const auto& watch) { return watch.second == INVALID_HANDLE_VALUE; });
             break;
         case ID_BTN_NEW_PLAYLIST:
             new_playlist(kLibrary);
@@ -2585,6 +2789,13 @@ namespace {
         case ID_BTN_IMPORT_FOLDER:
             start_import();
             break;
+        case ID_BTN_IMPORT_SONG: {
+            const int index = selected();
+            const fs::path folder = index < 0 ? kLibrary
+                : g.items[index].folder ? g.items[index].path : g.items[index].path.parent_path();
+            import_song(folder);
+            break;
+        }
         case ID_LB_MIDI:
             if (code == LBN_DBLCLK) {
                 int sel = selected();
@@ -3041,6 +3252,9 @@ namespace {
                 show_status();
                 update_focusability();
             }
+            else if (wp == IDT_LIBRARY) {
+                poll_library();
+            }
             else if (wp == IDT_DEVICES) {
                 KillTimer(wnd, IDT_DEVICES);
                 size_t before = g.devices.size();
@@ -3088,6 +3302,12 @@ namespace {
         case WM_DESTROY:
             KillTimer(wnd, IDT_FRAME);
             KillTimer(wnd, IDT_STATS);
+            KillTimer(wnd, IDT_LIBRARY);
+            if (g.libraryWatch != INVALID_HANDLE_VALUE)
+                FindCloseChangeNotification(g.libraryWatch);
+            for (const auto& watch : g.sourceWatches)
+                if (watch.second != INVALID_HANDLE_VALUE)
+                    FindCloseChangeNotification(watch.second);
             g.cancelLoad = true;
             g.cancelImport = true;
             if (g.loader.joinable())

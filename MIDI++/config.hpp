@@ -130,6 +130,8 @@ namespace midi {
         UISettings ui;
         std::map<std::string, std::map<std::string, std::string>> key_mappings;
         std::vector<std::string> playlistFiles;
+        std::vector<std::string> hiddenLibraryFolders;
+        std::map<std::string, std::string> importedFolderSources;
 
         static Config& getInstance();
 
